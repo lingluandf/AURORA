@@ -20,17 +20,22 @@ import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.asPaddingValues
 import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
@@ -49,6 +54,7 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import top.yukonga.miuix.kmp.basic.Card
@@ -108,6 +114,8 @@ internal object Radius {
 internal fun AuroraPage(
     title: String,
     underTitle: (@Composable ColumnScope.() -> Unit)? = null,
+    /** Extra room under the title, for a page that floats its own control at the top. */
+    topInset: Dp = 0.dp,
     content: @Composable ColumnScope.() -> Unit
 ) {
     // Split screen and freeform windows halve the height. A 30sp title, 24dp between groups and
@@ -115,12 +123,38 @@ internal fun AuroraPage(
     // half-height one, so the whole rhythm steps down together instead of just cropping.
     val compact = LocalConfiguration.current.screenHeightDp < 600
     val groupGap = if (compact) 16.dp else Space.group
+    val statusBarHeight = WindowInsets.statusBars.asPaddingValues().calculateTopPadding()
+    val listState = rememberLazyListState()
+    val reportScroll = LocalReportPageScroll.current
+    // Report, do not draw: the band itself lives outside the layer this page is drawn into.
+    // A step, not a ramp on the scroll distance. Fading the band in as the list scrolls mixes
+    // blurred and sharp text in a different ratio every frame, and that ratio change is what reads
+    // as text shimmering under the edge.
+    //
+    // Claim the flag on activation: all four pages stay composed, and snapshotFlow only emits on
+    // change, so a page scrolled before you left it would never re-report and the band would stay
+    // off on the page you came back to.
+    val active = LocalPageActive.current
+    // 0 = at the top, 1 = scrolled and still, 2 = scrolled and moving. The shell needs the third
+    // state to swap its blur for a wash while the content under it is in motion.
+    fun stateNow(): Float = when {
+        !listState.canScrollBackward -> 0f
+        listState.isScrollInProgress -> 2f
+        else -> 1f
+    }
+    LaunchedEffect(listState, reportScroll, active) {
+        if (!active) return@LaunchedEffect
+        reportScroll(stateNow())
+        snapshotFlow { stateNow() }.collect { reportScroll(it) }
+    }
+    Box(Modifier.fillMaxSize()) {
     LazyColumn(
+        state = listState,
         modifier = Modifier.fillMaxSize(),
         contentPadding = PaddingValues(
             start = Space.page,
             end = Space.page,
-            top = 8.dp,
+            top = statusBarHeight + 8.dp + topInset,
             // The dock floats over the list; the last group needs room to clear it.
             bottom = if (compact) 96.dp else 132.dp
         )
@@ -156,6 +190,7 @@ internal fun AuroraPage(
                 ) { content() }
             }
         }
+    }
     }
 }
 

@@ -122,8 +122,8 @@ fun ThemePanel(
 
         PanelCard(dark) {
             Text(
-                "亮色和暗色是两套单独调过的颜色，不是同一个色值调透明度。"
-                    + "暗色下会降低一点饱和度，避免在近黑背景上发亮刺眼。",
+                "亮色和暗色是两套单独调过的颜色。"
+                    + "暗色下降低一点饱和度，近黑背景上不刺眼。",
                 fontSize = 12.sp,
                 lineHeight = 19.sp,
                 color = muted

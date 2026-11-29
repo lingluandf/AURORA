@@ -9,9 +9,8 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.OutlinedTextFieldDefaults
-import androidx.compose.material3.Text
+import top.yukonga.miuix.kmp.basic.Text
+import top.yukonga.miuix.kmp.basic.TextField
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -67,19 +66,15 @@ internal fun AdminPanel(
         actions = { PanelButton("关闭", dark, true, Modifier.weight(1f), onDismiss) }
     ) {
         PanelCard(dark) {
-            OutlinedTextField(
+            TextField(
                 value = query,
                 onValueChange = { if (it.length <= 64) query = it },
                 modifier = Modifier.fillMaxWidth(),
                 singleLine = true,
-                placeholder = { Text("邮箱或昵称", fontSize = 13.sp, color = muted) },
-                textStyle = androidx.compose.ui.text.TextStyle(fontSize = 14.sp, color = ink),
-                shape = RoundedCornerShape(12.dp),
-                colors = OutlinedTextFieldDefaults.colors(
-                    focusedBorderColor = accent,
-                    unfocusedBorderColor = if (dark) Color(0xFF33383F) else Color(0xFFE2E6EC),
-                    cursorColor = accent
-                )
+                label = "邮箱或昵称",
+                useLabelAsPlaceholder = true,
+                cornerRadius = Radius.block,
+                textStyle = androidx.compose.ui.text.TextStyle(fontFamily = MiSans,fontSize = 14.sp, color = ink)
             )
             Spacer(Modifier.height(8.dp))
             Text(
@@ -256,7 +251,7 @@ internal fun AdminPanel(
     pendingDelete?.let { item ->
         ConfirmBox(
             title = "删除「" + item.name + "」",
-            body = "曲线和它下面的评论一起删除，作者也拿不回来。",
+            body = "曲线和评论一起删除，作者也拿不回来。",
             confirmLabel = "删除",
             onConfirm = {
                 pendingDelete = null

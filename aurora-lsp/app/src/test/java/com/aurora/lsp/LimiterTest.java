@@ -39,14 +39,4 @@ public class LimiterTest {
         assertEquals("a deep pack threshold clamps at -24 dBFS, not past it",
                 -24f, AuroraEngine.limiterFor(config, true).thresholdDb, 0.001f);
     }
-
-    @Test
-    public void makeupDoesNotMoveTheLimiter() {
-        // The LoudnessEnhancer sits downstream of this limiter, so makeup gain cannot be paid for
-        // with an earlier ceiling - doing that only made maximisation cancel itself out.
-        AuroraEngine.Config config = new AuroraEngine.Config();
-        config.loudnessMb = 1000;
-        assertEquals("the ceiling stays where the pack put it",
-                config.limiter.thresholdDb, AuroraEngine.limiterFor(config, false).thresholdDb, 0.001f);
-    }
 }

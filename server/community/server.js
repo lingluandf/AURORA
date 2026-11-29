@@ -117,6 +117,9 @@ function addColumn(table, name, decl) {
 }
 addColumn('presets', 'preset', "TEXT NOT NULL DEFAULT ''");
 addColumn('presets', 'strength', 'INTEGER NOT NULL DEFAULT 100');
+// 曲线是给哪种输出调出来的：'speaker'（外放）或 'bt'（蓝牙）。老数据都按外放算。
+addColumn('presets', 'output', "TEXT NOT NULL DEFAULT 'speaker'");
+db.exec('CREATE INDEX IF NOT EXISTS idx_presets_output_feed ON presets(hidden, output, id)');
 addColumn('accounts', 'email', 'TEXT');
 addColumn('accounts', 'email_verified_at', 'INTEGER');
 /** 'user' or 'admin'. Only an admin may remove other people's content or ban an account. */
@@ -181,6 +184,28 @@ function takeMailSlot() {
   if (mailWindow.count >= MAIL_PER_HOUR) return false;
   mailWindow.count += 1;
   return true;
+}
+
+// 每个 IP 每天能请求验证码的不同收件地址数。发码不要求邮箱已注册，只按邮箱限流的话，
+// 几十个不同地址各来一次就能把上面的全局额度打满，让全站一小时都登不进来，
+// 顺便把那些信真投给了陌生人。按地址去重，所以同一地址重试不消耗额度。
+const CODE_RECIPIENTS_PER_DAY = 5;
+const recipientDay = new Map();
+function recipientBudget(ip) {
+  const day = dayKey(Date.now());
+  const record = recipientDay.get(ip);
+  if (!record || record.day !== day) {
+    const fresh = { day, addresses: new Set() };
+    recipientDay.set(ip, fresh);
+    // 一张按天的表，不清理就会一直长：超过两千个 IP 时把上一轮的整张换掉。
+    if (recipientDay.size > 2000) {
+      for (const [key, value] of recipientDay) {
+        if (value.day !== day) recipientDay.delete(key);
+      }
+    }
+    return fresh.addresses;
+  }
+  return record.addresses;
 }
 
 function sendCodeQueued(email, code) {
@@ -449,6 +474,7 @@ function card(row, viewerAccountId, likedKnown) {
     bandHz: row.band_hz,
     preset: row.preset || '',
     strength: row.strength === null || row.strength === undefined ? 100 : row.strength,
+    output: row.output === 'bt' ? 'bt' : 'speaker',
     nickname: row.nickname,
     avatar: row.avatar,
     likes: row.likes_count,
@@ -673,6 +699,14 @@ function handle(req, res, route, url, body) {
     const sentToday = row && row.sent_day === day ? row.sent_count : 0;
     if (sentToday >= CODE_PER_DAY) return reply(res, 429, { ok: false, error: 'dailyLimit' });
     // 全局发信额度用完就直接拒绝：继续发只会把 SMTP 配额打爆，让所有人一起登不进来。
+    const budget = recipientBudget(ip);
+    if (!budget.has(email) && budget.size >= CODE_RECIPIENTS_PER_DAY) {
+      return reply(res, 429, {
+        ok: false,
+        error: 'dailyLimit',
+        message: '今天请求验证码的地址太多了，请明天再试。',
+      });
+    }
     if (!takeMailSlot()) {
       return reply(res, 429, {
         ok: false,
@@ -680,6 +714,7 @@ function handle(req, res, route, url, body) {
         message: '发信太频繁，请稍后再试。',
       });
     }
+    budget.add(email);
 
     const code = String(crypto.randomInt(0, 1000000)).padStart(6, '0');
     db.prepare(
@@ -775,6 +810,22 @@ function handle(req, res, route, url, body) {
       const avatarToDrop = account.avatar;
       db.exec('BEGIN');
       try {
+        // 冗余计数列要跟着行一起走。只删行不回调的话，别人帖子上的赞数和评论数就永久偏高，
+        // 点进去对不上，而且没有任何后台能再把它算回来。先按帖汇总再回减，顺序在删行之前。
+        const likedPosts = db.prepare(
+          'SELECT preset_id, COUNT(*) AS n FROM likes WHERE account_id = ? GROUP BY preset_id'
+        ).all(account.id);
+        const dropLike = db.prepare(
+          'UPDATE presets SET likes_count = MAX(likes_count - ?, 0) WHERE id = ?'
+        );
+        for (const row of likedPosts) dropLike.run(row.n, row.preset_id);
+        const writtenComments = db.prepare(
+          'SELECT preset_id, COUNT(*) AS n FROM comments WHERE account_id = ? GROUP BY preset_id'
+        ).all(account.id);
+        const dropComment = db.prepare(
+          'UPDATE presets SET comment_count = MAX(comment_count - ?, 0) WHERE id = ?'
+        );
+        for (const row of writtenComments) dropComment.run(row.n, row.preset_id);
         db.prepare('DELETE FROM likes WHERE account_id = ?').run(account.id);
         db.prepare(
           'DELETE FROM likes WHERE preset_id IN (SELECT id FROM presets WHERE account_id = ?)'
@@ -803,14 +854,26 @@ function handle(req, res, route, url, body) {
     const mine = url.searchParams.get('mine') === '1';
     if (mine) {
       if (!viewer) return reply(res, 401, { ok: false, error: 'unauthorized' });
-      const rows = db.prepare(`${FEED_SQL} AND p.account_id = ? ORDER BY p.id DESC LIMIT 60`).all(viewer.id);
+      // 同上：客户端这一栏没有翻页，60 条会把老帖子挤出列表，用户就删不掉自己的旧帖。
+      const rows = db.prepare(`${FEED_SQL} AND p.account_id = ? ORDER BY p.id DESC LIMIT 200`).all(viewer.id);
       return reply(res, 200, { ok: true, items: rows.map((row) => card(row, viewer.id)), nextCursor: null });
     }
     const cursor = Number(url.searchParams.get('cursor') || '0');
+    // 老客户端没有分区选择，仍然只看扬声器曲线。
+    const output = url.searchParams.get('output') ?? 'speaker';
+    if (output !== 'speaker' && output !== 'bt') {
+      return reply(res, 400, { ok: false, error: 'invalidOutput' });
+    }
+    const params = [output];
+    let where = FEED_SQL + ' AND p.output = ?';
     // cursor = 上一页最后一条的 id；首页没有 cursor，直接取最新。
-    const rows = cursor > 0
-      ? db.prepare(`${FEED_SQL} AND p.id < ? ORDER BY p.id DESC LIMIT ?`).all(cursor, PAGE_SIZE + 1)
-      : db.prepare(`${FEED_SQL} ORDER BY p.id DESC LIMIT ?`).all(PAGE_SIZE + 1);
+    if (cursor > 0) {
+      where += ' AND p.id < ?';
+      params.push(cursor);
+    }
+    where += ' ORDER BY p.id DESC LIMIT ?';
+    params.push(PAGE_SIZE + 1);
+    const rows = db.prepare(where).all(...params);
     const page = rows.slice(0, PAGE_SIZE);
     // One query for the whole page instead of one per card.
     let likedIds = new Set();
@@ -825,6 +888,7 @@ function handle(req, res, route, url, body) {
     const nextCursor = rows.length > PAGE_SIZE ? page[page.length - 1].id : null;
     return reply(res, 200, {
       ok: true,
+      outputPartition: true,
       items: page.map((row) => card(row, viewer ? viewer.id : undefined, likedIds.has(row.id))),
       nextCursor,
     });
@@ -895,6 +959,11 @@ function handle(req, res, route, url, body) {
     const strength = Number.isFinite(rawStrength)
       ? Math.min(100, Math.max(0, Math.round(rawStrength)))
       : 100;
+    // 这条曲线是给哪种输出调的。老客户端不传，按外放算。
+    const output = body.output === undefined ? 'speaker' : body.output;
+    if (output !== 'speaker' && output !== 'bt') {
+      return reply(res, 400, { ok: false, error: 'invalidOutput' });
+    }
     if (!name || !curve || !model || !deviceLabel) {
       return reply(res, 400, { ok: false, error: 'name, curve, model, deviceLabel required' });
     }
@@ -905,10 +974,10 @@ function handle(req, res, route, url, body) {
     if (overQuota('presets', account.id, 5, 20)) {
       return reply(res, 429, { ok: false, error: 'quota', message: '今天发布得有点多，歇一会儿再来。' });
     }
-    // 同一个人发同样的曲线没有任何意义，直接指向已有的那条。
+    // 同一专区内的重复曲线指向已有帖子。
     const duplicate = db.prepare(
-      'SELECT id, name FROM presets WHERE account_id = ? AND curve = ? AND hidden = 0 ORDER BY id DESC LIMIT 1'
-    ).get(account.id, curve);
+      'SELECT id, name FROM presets WHERE account_id = ? AND output = ? AND curve = ? AND hidden = 0 ORDER BY id DESC LIMIT 1'
+    ).get(account.id, output, curve);
     if (duplicate) {
       return reply(res, 409, {
         ok: false,
@@ -918,9 +987,9 @@ function handle(req, res, route, url, body) {
       });
     }
     const result = db.prepare(
-      'INSERT INTO presets (account_id, name, curve, model, device_label, band_hz, preset, strength, created_at) ' +
-      'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)'
-    ).run(account.id, name, curve, model, deviceLabel, bandHz, preset, strength, Date.now());
+      'INSERT INTO presets (account_id, name, curve, model, device_label, band_hz, preset, strength, output, created_at) ' +
+      'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'
+    ).run(account.id, name, curve, model, deviceLabel, bandHz, preset, strength, output, Date.now());
     return reply(res, 200, { ok: true, id: Number(result.lastInsertRowid) });
   }
 
@@ -980,7 +1049,7 @@ function handle(req, res, route, url, body) {
       SELECT p.*, a.nickname, a.avatar FROM likes l
       JOIN presets p ON p.id = l.preset_id
       JOIN accounts a ON a.id = p.account_id
-      WHERE l.account_id = ? AND p.hidden = 0
+      WHERE l.account_id = ? AND p.hidden = 0 AND a.banned_at IS NULL
       ORDER BY l.created_at DESC`).all(account.id);
     return reply(res, 200, { ok: true, items: rows.map((row) => card(row, account.id)) });
   }
@@ -990,17 +1059,20 @@ function handle(req, res, route, url, body) {
     const admin = requireAdmin(req, res);
     if (!admin) return;
     const cursor = Number(url.searchParams.get('cursor') || '0');
+    // 客户端的管理列表还没有翻页，一页只给 20 条就等于「第 21 条以后的帖子在 App 里删不掉」。
+    // 这里按一次能读完给，等服务端数据量真的超过这个数再补翻页 UI。
+    const ADMIN_LIMIT = 200;
     const rows = cursor > 0
       ? db.prepare(
         'SELECT p.*, a.nickname, a.avatar, a.email, a.banned_at FROM presets p ' +
         'JOIN accounts a ON a.id = p.account_id WHERE p.id < ? ORDER BY p.id DESC LIMIT ?'
-      ).all(cursor, PAGE_SIZE + 1)
+      ).all(cursor, ADMIN_LIMIT + 1)
       : db.prepare(
         'SELECT p.*, a.nickname, a.avatar, a.email, a.banned_at FROM presets p ' +
         'JOIN accounts a ON a.id = p.account_id ORDER BY p.id DESC LIMIT ?'
-      ).all(PAGE_SIZE + 1);
-    const page = rows.slice(0, PAGE_SIZE);
-    const nextCursor = rows.length > PAGE_SIZE ? page[page.length - 1].id : null;
+      ).all(ADMIN_LIMIT + 1);
+    const page = rows.slice(0, ADMIN_LIMIT);
+    const nextCursor = rows.length > ADMIN_LIMIT ? page[page.length - 1].id : null;
     return reply(res, 200, {
       ok: true,
       items: page.map((row) => {

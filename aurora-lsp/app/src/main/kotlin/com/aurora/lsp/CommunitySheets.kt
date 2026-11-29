@@ -1,6 +1,7 @@
 package com.aurora.lsp
 
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -8,9 +9,6 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.OutlinedTextFieldDefaults
-import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -19,24 +17,49 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.launch
+import top.yukonga.miuix.kmp.basic.RadioButton
+import top.yukonga.miuix.kmp.basic.Text
+import top.yukonga.miuix.kmp.basic.TextField
 import top.yukonga.miuix.kmp.theme.MiuixTheme
 import kotlin.math.abs
 
 /** A curve that never left the factory floor: every band within 0.5 dB of flat. */
 internal fun isFlatCurve(curve: FloatArray): Boolean = curve.all { abs(it) <= 0.5f }
 
+/** The two sections a curve can be published to. The server knows these two strings. */
+private const val TARGET_SPEAKER = "speaker"
+private const val TARGET_BT = "bt"
+
 /**
- * Publishing flow: pick a curve, confirm the name, publish.
+ * The curve this device actually uses on the Bluetooth route, or null when it follows the speaker
+ * curve.
  *
- * <p>Two refusals happen before the request is even worth sending: a curve that is flat all the way
- * across says nothing to the next person, and the same curve published twice clutters the feed.
- * The server enforces both; this screen says so first so nobody waits on a round trip to find out.
+ * <p>Null is the whole point: "follows the main curve" is not a Bluetooth tuning, so publishing it
+ * would send the speaker curve under a Bluetooth label. The form refuses instead of guessing.
+ */
+private fun bluetoothCurve(state: AuroraState): FloatArray? {
+    if (state.btPreset.isEmpty()) return null
+    state.userPresets.firstOrNull { it.id == state.btPreset }?.let { return it.curve }
+    val index = Presets.KEYS.indexOf(state.btPreset)
+    return if (index >= 0) Presets.curve(index) else null
+}
+
+/**
+ * Publishing flow: choose the section, confirm the curve, publish.
+ *
+ * <p>The section is asked first and answered by the user, not inherited from wherever they tapped:
+ * the same tap reaches this form from either section, and a curve filed under the wrong output is
+ * wrong for everyone who finds it. The section they came from is shown as a hint only.
+ *
+ * <p>Two refusals happen before the request is worth sending: a curve that is flat all the way
+ * across says nothing to the next person, and the same curve published twice clutters the feed. The
+ * server enforces both; this screen says so first so nobody waits on a round trip to find out.
  */
 @Composable
 internal fun ShareSheet(
@@ -44,6 +67,7 @@ internal fun ShareSheet(
     community: CommunityState,
     scope: CoroutineScope,
     dark: Boolean,
+    output: String = TARGET_SPEAKER,
     onDismiss: () -> Unit
 ) {
     val colors = MiuixTheme.colorScheme
@@ -52,16 +76,63 @@ internal fun ShareSheet(
     val accent = colors.primary
 
     val deviceLabel = ModelNames.friendly(state.device.model)
-    var name by remember {
-        mutableStateOf(if (state.preset == "custom") "我的曲线" else Presets.NAMES[state.presetIndex])
+    val signedIn = community.auth.loggedIn
+
+    // Nothing is preselected. A prefilled answer is not an answer, and after a detour through the
+    // sign-in form the section has to be chosen again rather than remembered for the user.
+    var target by remember { mutableStateOf<String?>(null) }
+    var name by remember { mutableStateOf("") }
+    var editedName by remember { mutableStateOf(false) }
+    // A curve the user picked out of their own presets. It replaces whatever the section would
+    // have sent: without this the picker only changed the name, and the post carried the curve
+    // that happened to be playing - under the other preset's title.
+    var picked by remember { mutableStateOf<FloatArray?>(null) }
+
+    val btCurve = bluetoothCurve(state)
+    val speakerCurve = state.curve
+    // The publisher's own preset key is only meaningful for the speaker route; a Bluetooth choice
+    // is named by whatever preset the Bluetooth config points at.
+    val btPresetKey = if (state.btPreset in Presets.KEYS) state.btPreset else "custom"
+
+    val chosenCurve: FloatArray? = picked ?: when (target) {
+        TARGET_SPEAKER -> speakerCurve
+        TARGET_BT -> btCurve
+        else -> null
     }
-    var curve by remember { mutableStateOf(state.curve.copyOf()) }
+    // A picked curve is one of the user's own, so the built-in key would be a false attribution.
+    val chosenPreset = when {
+        picked != null -> "custom"
+        target == TARGET_BT -> btPresetKey
+        else -> state.preset
+    }
+    // Strength is one number for the install; the Bluetooth section has no separate one. A picked
+    // preset is published at its own level, not at whatever happened to be dialled in here.
+    val chosenStrength = if (picked != null) 100 else state.strength
+
+    val flat = chosenCurve != null && isFlatCurve(chosenCurve)
+    val partition = community.outputSupport
+    val bluetoothUnsupported = partition != OutputPartition.Support.Supported
+    val bluetoothBlocked = target == TARGET_BT && (btCurve == null || bluetoothUnsupported)
+
     var publishing by remember { mutableStateOf(false) }
     var published by remember { mutableStateOf(false) }
     var note by remember { mutableStateOf<String?>(null) }
 
-    val flat = isFlatCurve(curve)
-    val signedIn = community.auth.loggedIn
+    fun nameFor(value: String?): String = when (value) {
+        TARGET_BT -> state.userPresets.firstOrNull { it.id == state.btPreset }?.name
+            ?: Presets.NAMES.getOrNull(Presets.KEYS.indexOf(state.btPreset))
+            ?: "蓝牙曲线"
+        TARGET_SPEAKER -> if (state.preset == "custom") "我的曲线" else Presets.NAMES[state.presetIndex]
+        else -> ""
+    }
+
+    fun pickTarget(value: String) {
+        target = value
+        picked = null
+        // The suggestion follows the section until the user writes their own name.
+        if (!editedName) name = nameFor(value)
+        note = null
+    }
 
     PanelScaffold(
         dark = dark,
@@ -78,28 +149,34 @@ internal fun ShareSheet(
                     dark = dark,
                     primary = true,
                     modifier = Modifier.weight(1f),
-                    enabled = !publishing && name.isNotBlank() && !flat && signedIn,
+                    enabled = !publishing && signedIn && chosenCurve != null &&
+                        name.isNotBlank() && !flat && !bluetoothBlocked,
                     onClick = {
-                        scope.launch {
-                            publishing = true
-                            note = null
-                            val bandHz = state.engineBandHz
-                                ?.joinToString(",") { Math.round(it).toString() }
-                                .orEmpty()
-                            when (val result = community.publish(
-                                name = name.trim(),
-                                curve = curve,
-                                model = state.device.model,
-                                deviceLabel = deviceLabel,
-                                bandHz = bandHz,
-                                preset = state.preset,
-                                strength = state.strength
-                            )) {
-                                is Community.Result.Ok -> published = true
-                                is Community.Result.Denied -> note = result.message ?: community.error
-                                is Community.Result.Failed -> note = community.error
+                        val curve = chosenCurve
+                        if (curve != null) {
+                            scope.launch {
+                                publishing = true
+                                note = null
+                                val bandHz = state.engineBandHz
+                                    ?.joinToString(",") { Math.round(it).toString() }
+                                    .orEmpty()
+                                when (val result = community.publish(
+                                    name = name.trim(),
+                                    curve = curve,
+                                    model = state.device.model,
+                                    deviceLabel = deviceLabel,
+                                    bandHz = bandHz,
+                                    preset = chosenPreset,
+                                    strength = chosenStrength,
+                                    output = target ?: TARGET_SPEAKER
+                                )) {
+                                    is Community.Result.Ok -> published = true
+                                    // The form keeps its name, section and curve, so a retry is one tap.
+                                    is Community.Result.Denied -> note = result.message ?: community.error
+                                    is Community.Result.Failed -> note = community.error
+                                }
+                                publishing = false
                             }
-                            publishing = false
                         }
                     }
                 )
@@ -107,24 +184,108 @@ internal fun ShareSheet(
         }
     ) {
         PanelCard(dark) {
+            Text("发布到哪个专区", fontSize = 15.sp, fontWeight = FontWeight.Medium, color = ink)
+            Spacer(Modifier.height(4.dp))
+            Text(
+                "两个专区各用各自的曲线。",
+                fontSize = 12.sp,
+                lineHeight = 18.sp,
+                color = muted
+            )
+            Spacer(Modifier.height(8.dp))
+            TargetRow(
+                selected = target == TARGET_SPEAKER,
+                title = "扬声器 EQ",
+                detail = "外放听感用的那条曲线",
+                ink = ink,
+                muted = muted,
+                onPick = { pickTarget(TARGET_SPEAKER) }
+            )
+            TargetRow(
+                selected = target == TARGET_BT,
+                title = "蓝牙 EQ",
+                detail = if (btCurve == null) {
+                    "还没有蓝牙配置"
+                } else {
+                    "耳机、蓝牙音箱用的那条曲线"
+                },
+                ink = ink,
+                muted = muted,
+                onPick = { pickTarget(TARGET_BT) }
+            )
+            Spacer(Modifier.height(6.dp))
+            val sourceLabel = if (output == TARGET_BT) "蓝牙 EQ" else "扬声器 EQ"
+            Text(
+                "你从「$sourceLabel」进来，发布位置以上面选中的为准。",
+                fontSize = 11.sp,
+                lineHeight = 16.sp,
+                color = muted
+            )
+        }
+
+        PanelCard(dark) {
             Text("曲线", fontSize = 15.sp, fontWeight = FontWeight.Medium, color = ink)
             Spacer(Modifier.height(8.dp))
-            CurvePreview(curve, accent, muted, showScale = true)
-            Spacer(Modifier.height(12.dp))
-            OutlinedTextField(
-                value = name,
-                onValueChange = { if (it.length <= 20) name = it },
-                modifier = Modifier.fillMaxWidth(),
-                singleLine = true,
-                placeholder = { Text("给这条曲线起个名字", fontSize = 13.sp, color = muted) },
-                textStyle = androidx.compose.ui.text.TextStyle(fontSize = 14.sp, color = ink),
-                shape = RoundedCornerShape(12.dp),
-                colors = OutlinedTextFieldDefaults.colors(
-                    focusedBorderColor = accent,
-                    unfocusedBorderColor = if (dark) Color(0xFF33383F) else Color(0xFFE2E6EC),
-                    cursorColor = accent
+            if (chosenCurve == null) {
+                Text(
+                    if (target == TARGET_BT) {
+                        "蓝牙专区没有独立配置，没有可发布的曲线。"
+                    } else {
+                        "先选一个专区，这里显示它的曲线。"
+                    },
+                    fontSize = 12.sp,
+                    lineHeight = 18.sp,
+                    color = muted
                 )
-            )
+            } else {
+                CurvePreview(chosenCurve, accent, muted, showScale = true)
+                Spacer(Modifier.height(12.dp))
+                TextField(
+                    value = name,
+                    onValueChange = {
+                        if (it.length <= 20) {
+                            name = it
+                            editedName = true
+                        }
+                    },
+                    modifier = Modifier.fillMaxWidth(),
+                    singleLine = true,
+                    label = "给这条曲线起个名字",
+                    useLabelAsPlaceholder = true,
+                    cornerRadius = 12.dp,
+                    textStyle = TextStyle(fontFamily = MiSans,fontSize = 14.sp, color = ink)
+                )
+            }
+        }
+
+        // The two reasons a Bluetooth post is refused, each with the step that resolves it.
+        if (target == TARGET_BT && btCurve == null) {
+            PanelCard(dark) {
+                Text("还没有蓝牙配置", fontSize = 14.sp, fontWeight = FontWeight.Medium, color = ink)
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    "当前蓝牙路由跟随扬声器曲线，没有单独调过。先去「音效」页给蓝牙挑一条曲线。" +
+                        "这里不会用扬声器曲线顶替。",
+                    fontSize = 12.sp,
+                    lineHeight = 18.sp,
+                    color = muted
+                )
+            }
+        } else if (target == TARGET_BT && bluetoothUnsupported) {
+            PanelCard(dark) {
+                Text("这个服务端还不支持蓝牙专区", fontSize = 14.sp, fontWeight = FontWeight.Medium, color = ink)
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    if (partition == OutputPartition.Support.Unsupported) {
+                        "接口现在忽略分区参数，蓝牙发布会被记成扬声器。等社区服务升级后再发。"
+                    } else {
+                        "还没确认服务端的分区能力，先不发。联网后回社区列表重试一次即可确认。"
+                    },
+                    fontSize = 12.sp,
+                    lineHeight = 18.sp,
+                    color = muted
+                )
+            }
         }
 
         if (flat) {
@@ -151,9 +312,9 @@ internal fun ShareSheet(
             }
         }
 
-        if (state.userPresets.isNotEmpty()) {
+        if (state.userPresets.isNotEmpty() && target != null) {
             PanelCard(dark) {
-                Text("或者挑一条我保存过的", fontSize = 15.sp, fontWeight = FontWeight.Medium, color = ink)
+                Text("或挑一条已保存的", fontSize = 15.sp, fontWeight = FontWeight.Medium, color = ink)
                 Spacer(Modifier.height(4.dp))
                 state.userPresets.forEach { preset ->
                     Spacer(Modifier.height(2.dp))
@@ -162,8 +323,12 @@ internal fun ShareSheet(
                             .fillMaxWidth()
                             .clip(RoundedCornerShape(10.dp))
                             .clickable {
-                                curve = preset.curve.copyOf()
+                                // Picking a stored curve is an edit the user made, so the name
+                                // follows the choice and does not get overwritten by the section.
+                                picked = preset.curve.copyOf()
                                 name = preset.name
+                                editedName = true
+                                note = null
                             }
                             .padding(vertical = 8.dp, horizontal = 6.dp),
                         verticalAlignment = Alignment.CenterVertically
@@ -181,8 +346,9 @@ internal fun ShareSheet(
             PanelCard(dark) {
                 Text("已发布", fontSize = 15.sp, fontWeight = FontWeight.Medium, color = accent)
                 Spacer(Modifier.height(4.dp))
+                val where = if (target == TARGET_BT) "蓝牙 EQ" else "扬声器 EQ"
                 Text(
-                    "它会出现在社区的列表里。想改名或删掉，去社区页的「我的发布」。",
+                    "它会出现在$where 的列表里。改名或删除去「我的发布」。",
                     fontSize = 12.sp,
                     lineHeight = 18.sp,
                     color = muted
@@ -194,6 +360,33 @@ internal fun ShareSheet(
             PanelCard(dark) {
                 Text(message, fontSize = 12.sp, lineHeight = 18.sp, color = colors.error)
             }
+        }
+    }
+}
+
+/** One choice in the "which section" question: a radio, a name, and what it is for. */
+@Composable
+private fun TargetRow(
+    selected: Boolean,
+    title: String,
+    detail: String,
+    ink: androidx.compose.ui.graphics.Color,
+    muted: androidx.compose.ui.graphics.Color,
+    onPick: () -> Unit
+) {
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(10.dp))
+            .clickable(onClick = onPick)
+            .padding(vertical = 6.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        RadioButton(selected = selected, onClick = onPick)
+        Spacer(Modifier.width(8.dp))
+        Column(Modifier.weight(1f)) {
+            Text(title, fontSize = 14.sp, color = ink)
+            Text(detail, fontSize = 11.sp, lineHeight = 16.sp, color = muted)
         }
     }
 }
@@ -215,7 +408,7 @@ internal fun MyLikesPanel(
     PanelScaffold(
         dark = dark,
         title = "我的喜欢",
-        subtitle = "你点过喜欢的曲线会留在这里，换设备登录同一个邮箱也还在。",
+        subtitle = "点过喜欢的曲线会留在这里，换设备登录同一邮箱也在。",
         onBack = onDismiss,
         actions = {
             PanelButton("关闭", dark, true, Modifier.weight(1f), onDismiss)
@@ -224,7 +417,7 @@ internal fun MyLikesPanel(
         when {
             !community.auth.loggedIn -> PanelCard(dark) {
                 Text(
-                    "登录后才有「我的喜欢」——喜欢是跟着账号走的。",
+                    "登录后才有「我的喜欢」。",
                     fontSize = 12.sp,
                     lineHeight = 18.sp,
                     color = muted
@@ -238,7 +431,7 @@ internal fun MyLikesPanel(
             }
             community.myLikes.isEmpty() -> PanelCard(dark) {
                 Text(
-                    "还没有喜欢的曲线。在社区里看到合适的，点一下「喜欢」就会出现在这里。",
+                    "还没有喜欢的曲线。在社区里点「喜欢」就会出现在这里。",
                     fontSize = 12.sp,
                     lineHeight = 18.sp,
                     color = muted

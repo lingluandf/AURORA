@@ -1,6 +1,7 @@
 package com.aurora.lsp
 
 import top.yukonga.miuix.kmp.basic.Switch
+import top.yukonga.miuix.kmp.basic.TextField
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.FastOutSlowInEasing
@@ -22,8 +23,6 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -168,7 +167,7 @@ fun FeedbackSheet(
             Spacer(Modifier.height(16.dp))
             Text("具体是什么情况", fontSize = 12.sp, color = muted)
             Spacer(Modifier.height(8.dp))
-            OutlinedTextField(
+            TextField(
                 value = text,
                 onValueChange = {
                     if (it.length <= 600) {
@@ -179,23 +178,14 @@ fun FeedbackSheet(
                 modifier = Modifier
                     .fillMaxWidth()
                     .heightIn(min = 108.dp),
-                placeholder = {
-                    Text(
-                        "比如：开着空间音频听歌，切到柏林之声后声音没有变化。",
-                        fontSize = 13.sp,
-                        color = muted
-                    )
-                },
-                textStyle = androidx.compose.ui.text.TextStyle(
+                singleLine = false,
+                label = "比如：开着空间音频听歌，切到柏林之声后声音没有变化。",
+                useLabelAsPlaceholder = true,
+                cornerRadius = 12.dp,
+                textStyle = androidx.compose.ui.text.TextStyle(fontFamily = MiSans,
                     fontSize = 14.sp,
                     color = ink,
                     lineHeight = 20.sp
-                ),
-                shape = RoundedCornerShape(12.dp),
-                colors = OutlinedTextFieldDefaults.colors(
-                    focusedBorderColor = accent,
-                    unfocusedBorderColor = if (dark) Color(0xFF33383F) else Color(0xFFE2E6EC),
-                    cursorColor = accent
                 )
             )
 
@@ -204,7 +194,7 @@ fun FeedbackSheet(
                 Column(Modifier.weight(1f)) {
                     Text("上传运行日志", fontSize = 14.sp, color = ink)
                     Text(
-                        "强烈建议开启。没有日志的问题基本无法定位。",
+                        "建议开启，没有日志的问题难以定位。",
                         fontSize = 11.sp,
                         lineHeight = 16.sp,
                         color = if (withLogs) muted else WarnColor
@@ -252,7 +242,7 @@ fun FeedbackSheet(
                                 hint = null
                                 onSubmit(problem, trimmed, withLogs)
                             } else {
-                                hint = "先写一句具体是什么情况（至少 $MIN_TEXT 个字），不然看不出问题在哪。"
+                                hint = "先写一句具体情况（至少 $MIN_TEXT 个字），否则无法定位。"
                             }
                         }
                         .padding(vertical = 13.dp),

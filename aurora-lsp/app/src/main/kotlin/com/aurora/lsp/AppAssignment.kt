@@ -131,7 +131,7 @@ fun PresetPanel(
                 Text("预设与分配", fontSize = 24.sp, fontWeight = FontWeight.SemiBold, color = ink)
                 Spacer(Modifier.height(6.dp))
                 Text(
-                    "自己保存的曲线可以随时改名；指定了应用之后，那个应用播放时永远用它，不受全局预设影响。",
+                    "自己保存的曲线可以改名；指定应用后，它播放时只用这条。",
                     fontSize = 13.sp,
                     lineHeight = 19.sp,
                     color = muted
@@ -155,7 +155,7 @@ fun PresetPanel(
                                 .background(card).padding(16.dp)
                         ) {
                             Text(
-                                "还没有自建预设。去「均衡」页拖一条曲线，点保存并起个名字，它就会出现在这里。",
+                                "还没有自建预设。去「均衡」页调一条，保存并命名后出现在这里。",
                                 fontSize = 12.sp,
                                 lineHeight = 19.sp,
                                 color = muted
@@ -174,7 +174,7 @@ fun PresetPanel(
                                         value = draftName,
                                         onValueChange = { if (it.length <= 24) draftName = it },
                                         singleLine = true,
-                                        textStyle = androidx.compose.ui.text.TextStyle(
+                                        textStyle = androidx.compose.ui.text.TextStyle(fontFamily = MiSans,
                                             fontSize = 15.sp, color = ink
                                         ),
                                         modifier = Modifier.weight(1f)
@@ -245,7 +245,7 @@ fun PresetPanel(
                             value = query,
                             onValueChange = { query = it },
                             singleLine = true,
-                            textStyle = androidx.compose.ui.text.TextStyle(
+                            textStyle = androidx.compose.ui.text.TextStyle(fontFamily = MiSans,
                                 fontSize = 14.sp, color = ink
                             ),
                             decorationBox = { inner ->
@@ -368,7 +368,10 @@ private fun ChoiceRow(
 
 internal fun presetLabel(id: String?, state: AuroraState): String {
     if (id == null) return "跟随全局预设"
-    if (Presets.hasKey(id)) return Presets.NAMES[Presets.indexOf(id)]
+    // A key retired by the preset trim still names a real curve; migrate before deciding it is
+    // gone, or a working assignment reads as "deleted".
+    val key = Presets.migrate(id)
+    if (Presets.hasKey(key)) return Presets.NAMES[Presets.indexOf(key)]
     return state.userPresets.firstOrNull { it.id == id }?.name ?: "预设已删除"
 }
 

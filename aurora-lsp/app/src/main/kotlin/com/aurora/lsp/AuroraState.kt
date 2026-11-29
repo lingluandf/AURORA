@@ -52,6 +52,10 @@ class AuroraState(private val context: Context) {
     var savedCurve by mutableStateOf<FloatArray?>(null)
         private set
 
+    /** Preset used only while the route is Bluetooth. Empty means "follow the main curve". */
+    var btPreset by mutableStateOf("")
+        private set
+
     /** Recent engine state changes, oldest first. Shown on the diagnostics page. */
     var engineLog by mutableStateOf<List<String>>(emptyList())
         private set
@@ -68,8 +72,8 @@ class AuroraState(private val context: Context) {
     var spread by mutableStateOf(0f)
         private set
 
-    /** Perceived loudness boost in dB (LoudnessEnhancer), 0-10. */
-    var loudnessDb by mutableStateOf(0f)
+    /** Hardware gain steps written to the amplifier's Digital PCM Volume, 0 to [HW_GAIN_MAX]. */
+    var hwGain by mutableStateOf(0)
         private set
 
     /** Gains the engine actually wrote, as reported back through aurora_backend_bands. */
@@ -117,10 +121,11 @@ class AuroraState(private val context: Context) {
         val userPresetsRaw: String?,
         val appMapRaw: String?,
         val spreadRaw: String?,
-        val loudnessRaw: String?,
+        val hwGainRaw: String?,
         val bandHzRaw: String?,
         val adaptRaw: String?,
         val packRaw: String?,
+        val btPresetRaw: String?,
         val device: DeviceProfile
     )
 
@@ -153,10 +158,11 @@ class AuroraState(private val context: Context) {
             userPresetsRaw = read(AuroraEngine.K_USER_PRESETS),
             appMapRaw = read(AuroraEngine.K_APP_MAP),
             spreadRaw = read(AuroraEngine.K_SPREAD),
-            loudnessRaw = read(AuroraEngine.K_LOUDNESS),
+            hwGainRaw = read(AuroraEngine.K_HW_GAIN),
             bandHzRaw = read(AuroraEngine.R_BANDHZ),
             adaptRaw = read(AuroraEngine.R_ADAPT),
             packRaw = read(AuroraEngine.K_PACK),
+            btPresetRaw = read(AuroraEngine.K_BT_PRESET),
             device = DeviceProfile.read(resolver2)
         )
     }
@@ -167,8 +173,9 @@ class AuroraState(private val context: Context) {
             // An unknown key falls through to index 0 - the flat curve - which looks exactly like
             // "the module does nothing". The fallback stays (flat is the safe state); it just
             // stops being silent, so a typo is findable in the log.
-            if (stored == "custom" || stored in Presets.KEYS) {
-                preset = stored
+            val key = Presets.migrate(stored)
+            if (key == "custom" || key in Presets.KEYS) {
+                preset = key
             } else {
                 preset = "flat"
                 AuroraLog.append(context, "preset", "unknown key '" + stored + "', falling back to flat")
@@ -196,9 +203,10 @@ class AuroraState(private val context: Context) {
         userPresets = parsePresets(raw.userPresetsRaw)
         appMap = parseAppMap(raw.appMapRaw)
         spread = (raw.spreadRaw?.toIntOrNull() ?: 0) / 10f
-        loudnessDb = ((raw.loudnessRaw?.toIntOrNull() ?: 0) / 100f)
+        hwGain = (raw.hwGainRaw?.toIntOrNull() ?: 0).coerceIn(0, HW_GAIN_MAX)
         engineBandHz = parseHz(raw.bandHzRaw)
         adapt = raw.adaptRaw.orEmpty().let { if (it == "null") "" else it }
+        btPreset = raw.btPresetRaw.orEmpty().let { if (it == "null") "" else it }
         packName = raw.packRaw
             ?.takeIf { it.isNotBlank() && it != "null" }
             ?.let { runCatching { JSONObject(it).optString("name") }.getOrNull() }
@@ -211,7 +219,12 @@ class AuroraState(private val context: Context) {
         if (raw.isNullOrBlank() || raw == "null") return null
         val parts = raw.split(",")
         if (parts.size != AudioEq.BANDS) return null
-        return FloatArray(AudioEq.BANDS) { parts[it].trim().toFloatOrNull() ?: return null }
+        val table = FloatArray(AudioEq.BANDS) { parts[it].trim().toFloatOrNull() ?: return null }
+        // Before the 1.6.0 engine is loaded (installed but not rebooted) the report still holds the
+        // old decibel-style values, ten times the real frequency. Correcting here keeps both the
+        // band labels and the frequency string this app publishes from carrying that error.
+        val scale = if (table.max() > 20_000f) 0.1f else 1f
+        return if (scale == 1f) table else FloatArray(AudioEq.BANDS) { table[it] * scale }
     }
 
     /**
@@ -323,24 +336,54 @@ class AuroraState(private val context: Context) {
         refresh()
     }
 
+    /**
+     * Picks the curve that only applies while the route is Bluetooth. An empty key means "follow
+     * the main curve", which is also what a deleted preset falls back to.
+     */
+    suspend fun updateBluetoothPreset(key: String): Boolean = writeLock.withLock {
+        val allowed = key.isEmpty() || key in Presets.KEYS || userPresets.any { it.id == key }
+        // The key ends up in a shell command: anything not in the table becomes "follow".
+        val safe = if (allowed) key else ""
+        saving = true
+        error = null
+        val command = bluetoothPresetCommand(safe)
+        val output = if (command == lastCommand) {
+            saving = false
+            return@withLock safe == key
+        } else {
+            withContext(Dispatchers.IO) { runRoot(command) }
+        }
+        saving = false
+        if (!output.contains("AURORA_OK")) {
+            AuroraLog.append(context, "bt", "write failed: " + output.take(160))
+            error = "保存失败。请确认已给 AURORA 授予 Root 权限。"
+            return@withLock false
+        }
+        lastCommand = command
+        btPreset = safe
+        refresh()
+        safe == key
+    }
+
     /** Re-applies the curve the user saved earlier, after they switched to a preset. */
     suspend fun restoreSaved() {
         val saved = savedCurve ?: return
         update(newCurve = saved)
     }
 
-    /** Writes the two advanced DSP parameters through su. */
+    /** Writes the advanced parameters through su; the hardware gain also touches the mixer. */
     suspend fun updateAdvanced(
         spread: Float = this.spread,
-        loudnessDb: Float = this.loudnessDb
+        hwGain: Int = this.hwGain
     ) {
         saving = true
         error = null
+        val steps = hwGain.coerceIn(0, HW_GAIN_MAX)
         val cmd = buildString {
             append("settings put global ").append(AuroraEngine.K_SPREAD).append(' ')
             append((spread * 10).toInt())
-            append(" && settings put global ").append(AuroraEngine.K_LOUDNESS).append(' ')
-            append((loudnessDb * 100).toInt())
+            append(" && settings put global ").append(AuroraEngine.K_HW_GAIN).append(' ')
+            append(steps)
             append(" && echo AURORA_OK")
         }
         val output = withContext(Dispatchers.IO) { runRoot(cmd) }
@@ -351,8 +394,64 @@ class AuroraState(private val context: Context) {
         }
         lastCommand = cmd
         this.spread = spread
-        this.loudnessDb = loudnessDb
+        this.hwGain = steps
         refresh()
+        // The mixer write itself is driven by the screen's LaunchedEffect on hwGain: calling it
+        // here as well meant every slider commit forked su twice for the same value.
+    }
+
+    /**
+     * Writes the amplifier's Digital PCM Volume: stock base + steps, or the exact stock value when
+     * off. The mixer value survives playback, system-volume changes and even an audioserver restart,
+     * so this only has to run when the setting changes or the app starts.
+     */
+    suspend fun applyHwGain() {
+        // The master switch owns this too. It is a bypass that lives outside the effect chain, so
+        // "off means factory sound" only holds if the amplifier is put back as well.
+        val steps = if (enabled) hwGain.coerceIn(0, HW_GAIN_MAX) else 0
+        val outcome = withContext(Dispatchers.IO) {
+            val storedBase = Settings.Global.getString(context.contentResolver,
+                    AuroraEngine.K_HW_GAIN_BASE)?.toIntOrNull()
+            // A measured base is only stored when the read actually worked. Guessing a factory
+            // value and writing it down would make every later step relative to a number this
+            // code invented, and "off" would no longer be factory either. -1 means "unknown".
+            val base = storedBase ?: readHwGainBase()
+            if (base == null) return@withContext "unread"
+            if (storedBase == null) {
+                runRoot("settings put global ${AuroraEngine.K_HW_GAIN_BASE} $base")
+            }
+            val target = (base + steps).coerceAtMost(HW_GAIN_CEILING)
+            val cmd = "tinymix \"T Digital PCM Volume\" $target" +
+                    " && tinymix \"B Digital PCM Volume\" $target" +
+                    " && echo AURORA_OK"
+            runRoot(cmd)
+        }
+        if (outcome == "unread") {
+            error = "读不到功放出厂增益，硬件音量未改动。"
+        } else if (!outcome.contains("AURORA_OK")) {
+            error = "硬件音量写入失败。请确认已给 AURORA 授予 Root 权限。"
+        }
+    }
+
+    /**
+     * The amplifier's factory Digital PCM Volume, or null when the mixer did not answer in the
+     * shape this expects.
+     *
+     * <p>The match is anchored to the control name. tinymix prints a "Number of controls: 187"
+     * header on some builds, and an unanchored ": number" match took that count as the gain.
+     */
+    private fun readHwGainBase(): Int? {
+        val output = runRoot("tinymix \"T Digital PCM Volume\"")
+        val match = Regex("T\\s+Digital\\s+PCM\\s+Volume[^0-9]{0,24}(\\d+)").find(output)
+                ?: return null
+        val value = match.groupValues[1].toIntOrNull() ?: return null
+        return value.takeIf { it in 0..HW_GAIN_CEILING }
+    }
+
+    companion object {
+        /** Steps of Digital PCM Volume the hardware gain may add; +1 step is a small, safe nudge. */
+        const val HW_GAIN_MAX = 32
+        private const val HW_GAIN_CEILING = 913
     }
 
     /**
@@ -442,12 +541,22 @@ class AuroraState(private val context: Context) {
         return json.toString()
     }
 
-    /** Saves the given curve under a new name; the newest preset lands at the end of the list. */
-    suspend fun savePreset(name: String, curve: FloatArray) {
+    /**
+     * Stores a curve under a new name. Returns its id, or null when the write failed.
+     *
+     * <p>Held under its own lock: the JSON is built from the in-memory list, so two saves that
+     * start within one `su` round trip used to both read the old list and the second overwrote the
+     * first - silently, with both reporting success. This lock is separate from [writeLock] because
+     * this path never calls update(); the ones that do would deadlock on a non-reentrant mutex.
+     */
+    suspend fun savePreset(name: String, curve: FloatArray): String? = saveLock.withLock {
         val id = "u" + System.currentTimeMillis()
         val updated = userPresets + UserPreset(id, name.trim().ifBlank { "我的预设" }, curve)
         commit(AuroraEngine.K_USER_PRESETS, presetsToJson(updated))
+        if (error == null) id else null
     }
+
+    private val saveLock = Mutex()
 
     suspend fun renamePreset(id: String, name: String) {
         val updated = userPresets.map {
@@ -469,6 +578,11 @@ class AuroraState(private val context: Context) {
         val cleaned = appMap.filterNot { it.value == id }
         if (cleaned.size != appMap.size) {
             commit(AuroraEngine.K_APP_MAP, appMapToJson(cleaned))
+        }
+        // The Bluetooth choice is a key of its own and would outlive its target: the engine falls
+        // back to "follow" on its own, but the setting keeps pointing at a preset that is gone.
+        if (btPreset == id) {
+            updateBluetoothPreset("")
         }
     }
 
@@ -496,6 +610,13 @@ class AuroraState(private val context: Context) {
     /** Last shell command that succeeded, so tapping the same thing twice forks su once. */
     private var lastCommand: String = ""
 
+    /**
+     * Every `su` write in the process goes through here one at a time.
+     *
+     * <p>Callers used to serialise themselves, but only two of the eight write paths did; the rest
+     * could finish out of order and overwrite each other.
+     */
+    @Synchronized
     private fun runRoot(command: String): String {
         val output = StringBuilder()
         var process: Process? = null
@@ -523,4 +644,20 @@ class AuroraState(private val context: Context) {
             "error:${t.javaClass.simpleName}"
         }
     }
+}
+
+/**
+ * The write for one Bluetooth preset choice, and nothing else.
+ *
+ * <p>A Bluetooth curve is saved by pointing the Bluetooth key at a preset. The speaker preset, its
+ * strength and the saved curve are separate keys: saving someone else's Bluetooth curve must not
+ * change how this phone sounds on its own speakers, so this command is the only one that runs.
+ */
+internal fun bluetoothPresetCommand(key: String): String = if (key.isEmpty()) {
+    "settings delete global " + AuroraEngine.K_BT_PRESET + " && echo AURORA_OK"
+} else {
+    // Quoted like every other settings write in this file. The key is whitelisted today, but the
+    // one path that skips quoting is the one that becomes an injection the day the whitelist slips.
+    "settings put global " + AuroraEngine.K_BT_PRESET + " '" + key.replace("'", "'\\''") +
+            "' && echo AURORA_OK"
 }

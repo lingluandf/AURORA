@@ -18,9 +18,9 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.OutlinedTextFieldDefaults
-import androidx.compose.material3.Text
+import androidx.compose.foundation.text.KeyboardOptions
+import top.yukonga.miuix.kmp.basic.Text
+import top.yukonga.miuix.kmp.basic.TextField
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -34,6 +34,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
@@ -135,39 +136,33 @@ internal fun LoginPanel(
         PanelCard(dark) {
             Text("邮箱", fontSize = 15.sp, fontWeight = FontWeight.Medium, color = ink)
             Spacer(Modifier.height(8.dp))
-            OutlinedTextField(
+            TextField(
                 value = email,
                 onValueChange = { if (it.length <= 120 && stage == 0) email = it },
                 modifier = Modifier.fillMaxWidth(),
                 singleLine = true,
                 enabled = stage == 0 && !busy,
-                placeholder = { Text("you@example.com", fontSize = 14.sp, color = muted) },
-                textStyle = androidx.compose.ui.text.TextStyle(fontSize = 15.sp, color = ink),
-                shape = RoundedCornerShape(12.dp),
-                colors = OutlinedTextFieldDefaults.colors(
-                    focusedBorderColor = accent,
-                    unfocusedBorderColor = if (dark) Color(0xFF33383F) else Color(0xFFE2E6EC),
-                    cursorColor = accent
-                )
+                label = "you@example.com",
+                useLabelAsPlaceholder = true,
+                cornerRadius = 12.dp,
+                textStyle = androidx.compose.ui.text.TextStyle(fontFamily = MiSans,fontSize = 15.sp, color = ink),
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Email)
             )
             if (stage == 1) {
                 Spacer(Modifier.height(16.dp))
                 Text("验证码", fontSize = 15.sp, fontWeight = FontWeight.Medium, color = ink)
                 Spacer(Modifier.height(8.dp))
-                OutlinedTextField(
+                TextField(
                     value = code,
                     onValueChange = { if (it.length <= 6) code = it.filter { c -> c.isDigit() } },
                     modifier = Modifier.fillMaxWidth(),
                     singleLine = true,
                     enabled = !busy,
-                    placeholder = { Text("6 位数字", fontSize = 14.sp, color = muted) },
-                    textStyle = androidx.compose.ui.text.TextStyle(fontSize = 20.sp, color = ink),
-                    shape = RoundedCornerShape(12.dp),
-                    colors = OutlinedTextFieldDefaults.colors(
-                        focusedBorderColor = accent,
-                        unfocusedBorderColor = if (dark) Color(0xFF33383F) else Color(0xFFE2E6EC),
-                        cursorColor = accent
-                    )
+                    label = "6 位数字",
+                    useLabelAsPlaceholder = true,
+                    cornerRadius = 12.dp,
+                    textStyle = androidx.compose.ui.text.TextStyle(fontFamily = MiSans,fontSize = 20.sp, color = ink),
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number)
                 )
                 Spacer(Modifier.height(10.dp))
                 Text(
@@ -181,7 +176,7 @@ internal fun LoginPanel(
             }
             Spacer(Modifier.height(12.dp))
             Text(
-                "邮箱只用来登录和找回账号，不会出现在你发布的曲线旁边。",
+                "邮箱只用来登录和找回账号，不会公开。",
                 fontSize = 11.sp,
                 lineHeight = 16.sp,
                 color = muted
@@ -238,23 +233,8 @@ internal fun AccountPanel(
         }
     }
 
-    val toCrop = cropSource
-    if (toCrop != null) {
-        AvatarCropPanel(
-            source = toCrop,
-            dark = dark,
-            onCancel = { cropSource = null }
-        ) { jpeg ->
-            scope.launch {
-                busy = true
-                note = if (auth.uploadAvatar(jpeg)) "头像已更新。" else auth.error
-                busy = false
-                cropSource = null
-                community.refreshFeed()
-            }
-        }
-        return
-    }
+    // The crop panel is hosted after the page, so it fades over it instead of replacing it.
+
 
     PanelScaffold(
         dark = dark,
@@ -287,19 +267,15 @@ internal fun AccountPanel(
         PanelCard(dark) {
             Text("昵称", fontSize = 15.sp, fontWeight = FontWeight.Medium, color = ink)
             Spacer(Modifier.height(8.dp))
-            OutlinedTextField(
+            TextField(
                 value = nickname,
                 onValueChange = { if (it.length <= 16) nickname = it },
                 modifier = Modifier.fillMaxWidth(),
                 singleLine = true,
-                placeholder = { Text("最多 16 个字", fontSize = 13.sp, color = muted) },
-                textStyle = androidx.compose.ui.text.TextStyle(fontSize = 14.sp, color = ink),
-                shape = RoundedCornerShape(12.dp),
-                colors = OutlinedTextFieldDefaults.colors(
-                    focusedBorderColor = accent,
-                    unfocusedBorderColor = if (dark) Color(0xFF33383F) else Color(0xFFE2E6EC),
-                    cursorColor = accent
-                )
+                label = "最多 16 个字",
+                useLabelAsPlaceholder = true,
+                cornerRadius = 12.dp,
+                textStyle = androidx.compose.ui.text.TextStyle(fontFamily = MiSans,fontSize = 14.sp, color = ink)
             )
             Spacer(Modifier.height(16.dp))
             Text("头像", fontSize = 15.sp, fontWeight = FontWeight.Medium, color = ink)
@@ -326,7 +302,7 @@ internal fun AccountPanel(
                     )
                     Spacer(Modifier.height(3.dp))
                     Text(
-                        if (busy) "上传中…" else "点这里从相册选一张，裁成圆形",
+                        if (busy) "上传中…" else "从相册选一张，裁成圆形",
                         fontSize = 11.sp,
                         lineHeight = 16.sp,
                         color = muted
@@ -362,7 +338,7 @@ internal fun AccountPanel(
             Text(auth.email.ifBlank { "—" }, fontSize = 15.sp, color = ink)
             Spacer(Modifier.height(6.dp))
             Text(
-                "换设备或重装后，用这个邮箱收一次验证码就能找回全部内容。",
+                "换设备或重装后，收一次验证码就能找回。",
                 fontSize = 12.sp,
                 lineHeight = 18.sp,
                 color = muted
@@ -406,7 +382,7 @@ internal fun AccountPanel(
             )
             Spacer(Modifier.height(6.dp))
             Text(
-                "注销会删掉这个账号发布过的曲线、评论和喜欢，邮箱可以重新注册。",
+                "注销会删掉发布的曲线、评论和喜欢，邮箱可重新注册。",
                 fontSize = 11.sp,
                 lineHeight = 16.sp,
                 color = muted
@@ -414,10 +390,28 @@ internal fun AccountPanel(
         }
     }
 
+    MotionOverlay(visible = cropSource != null) {
+        rememberLastNonNull(cropSource)?.let { cropInput ->
+            AvatarCropPanel(
+                source = cropInput,
+                dark = dark,
+                onCancel = { cropSource = null }
+            ) { jpeg ->
+                scope.launch {
+                    busy = true
+                    note = if (auth.uploadAvatar(jpeg)) "头像已更新。" else auth.error
+                    busy = false
+                    cropSource = null
+                    community.refreshFeed()
+                }
+            }
+        }
+    }
+
     if (confirmingDelete) {
         ConfirmBox(
             title = "注销账号？",
-            body = "你发布的曲线、收到的喜欢和评论会一起删除，这个操作无法撤销。",
+            body = "发布的曲线、收到的喜欢和评论会一起删除，无法撤销。",
             confirmLabel = "注销",
             onConfirm = {
                 confirmingDelete = false
@@ -462,7 +456,7 @@ internal fun MyPostsPanel(
     PanelScaffold(
         dark = dark,
         title = "我的发布",
-        subtitle = "发出去的曲线自己可以删。删掉之后别人也看不到了。",
+        subtitle = "自己发的曲线可以删，删掉后别人也看不到。",
         onBack = onDismiss,
         actions = { PanelButton("关闭", dark, true, Modifier.weight(1f), onDismiss) }
     ) {
@@ -475,7 +469,7 @@ internal fun MyPostsPanel(
             }
             CommunityState.FeedStatus.Empty, CommunityState.FeedStatus.Idle -> PanelCard(dark) {
                 Text(
-                    "还没有发布过曲线。在社区页点「分享我的曲线」就能发一条。",
+                    "还没有发布过曲线。在社区页点「分享我的曲线」。",
                     fontSize = 12.sp,
                     lineHeight = 18.sp,
                     color = muted
@@ -526,7 +520,7 @@ internal fun MyPostsPanel(
     pending?.let { item ->
         ConfirmBox(
             title = "删除「" + item.name + "」？",
-            body = "这条曲线和它下面的评论会一起删除，别人也看不到了。",
+            body = "曲线和它的评论会一起删除，别人也看不到。",
             confirmLabel = "删除",
             onConfirm = {
                 pending = null
@@ -559,14 +553,14 @@ internal fun CommunityLoginHintDialog(onLogin: () -> Unit, onLater: () -> Unit) 
             Text("社区现在要登录了", fontSize = 17.sp, fontWeight = FontWeight.SemiBold, color = colors.onSurface)
             Spacer(Modifier.height(8.dp))
             Text(
-                "浏览别人的曲线不用登录；发布、喜欢和评论需要一个邮箱账号，这样你发出去的东西才真正属于你，换手机也能拿回来。",
+                "浏览不用登录。发布、喜欢和评论需要邮箱账号，换手机也能找回。",
                 fontSize = 13.sp,
                 lineHeight = 20.sp,
                 color = colors.onSurfaceVariantSummary
             )
             Spacer(Modifier.height(8.dp))
             Text(
-                "调音本身完全不受影响，不登录也能用。",
+                "调音不受影响，不登录也能用。",
                 fontSize = 12.sp,
                 lineHeight = 18.sp,
                 color = colors.onSurfaceVariantSummary

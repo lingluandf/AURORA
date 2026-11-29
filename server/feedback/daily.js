@@ -118,3 +118,25 @@ if (devices.length > 0) {
 const file = path.join(OUT, day + '.md');
 fs.writeFileSync(file, out.join('\n'), 'utf8');
 console.log('wrote ' + file + ' (reports=' + reports.length + ', devices=' + devices.length + ')');
+
+// 报告已经落盘，原始 jsonl 就没有长期价值了，但它是唯一没有上限的那份数据：
+// 256 KB 的请求体、30 次/分钟，一台脚本一小时能写几百兆，写满盘会连带打挂同机的社区服务。
+// 只留最近 KEEP_DAYS 天的原始记录，报告目录不动。
+const KEEP_DAYS = 30;
+const cutoff = new Date(Date.now() - KEEP_DAYS * 24 * 3600 * 1000);
+const stamp = (d) => d.getFullYear() + '-' +
+  String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0');
+const cutoffDay = stamp(cutoff);
+let removed = 0;
+for (const name of fs.readdirSync(DIR)) {
+  const match = /^(report|device)-(\d{4}-\d{2}-\d{2})\.jsonl$/.exec(name);
+  if (!match) continue;
+  if (match[2] >= cutoffDay) continue;
+  try {
+    fs.unlinkSync(path.join(DIR, name));
+    removed += 1;
+  } catch (error) {
+    console.error('prune failed for ' + name + ': ' + (error && error.message));
+  }
+}
+if (removed > 0) console.log('pruned ' + removed + ' raw files older than ' + cutoffDay);

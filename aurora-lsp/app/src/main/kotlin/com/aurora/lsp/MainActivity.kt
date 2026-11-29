@@ -87,6 +87,7 @@ import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.toArgb
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.TextStyle
@@ -109,7 +110,6 @@ import top.yukonga.miuix.kmp.basic.CardDefaults
 import top.yukonga.miuix.kmp.basic.Icon
 import top.yukonga.miuix.kmp.basic.Scaffold
 import top.yukonga.miuix.kmp.basic.Slider
-import top.yukonga.miuix.kmp.basic.Switch
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Check
 import top.yukonga.miuix.kmp.blur.layerBackdrop
@@ -144,7 +144,15 @@ class MainActivity : ComponentActivity() {
             statusBarStyle = SystemBarStyle.auto(clear, clear),
             navigationBarStyle = SystemBarStyle.auto(clear, clear)
         )
-        setContent { AuroraApp() }
+        setContent {
+            // MiSans for the whole app in one place: the default text style is replaced rather
+            // than patched per Text, so weights and the CJK/Latin pairing stay consistent without
+            // touching every call site. Explicit TextStyle builders carry the family themselves.
+            val base = androidx.compose.material3.LocalTextStyle.current.copy(fontFamily = MiSans)
+            CompositionLocalProvider(
+                androidx.compose.material3.LocalTextStyle provides base
+            ) { AuroraApp() }
+        }
     }
 }
 
@@ -173,7 +181,7 @@ private fun AuroraApp() {
     LaunchedEffect(Unit) {
         AuroraPalette.apply(prefs.getString("theme_id", DEFAULT_THEME_ID))
     }
-    val systemDark = (context.resources.configuration.uiMode and
+    val systemDark = (LocalConfiguration.current.uiMode and
             android.content.res.Configuration.UI_MODE_NIGHT_MASK) ==
             android.content.res.Configuration.UI_MODE_NIGHT_YES
     val dark = when (ui.themeMode) {
@@ -221,9 +229,11 @@ private fun AuroraApp() {
     // The module writes a profile when it probes the device at boot. "I turned it on and nothing
     // happened" has three different causes, so each gets its own notice instead of one vague page.
     val profile = state.device
+    var showAbout by remember { mutableStateOf(false) }
     var showFeedback by remember { mutableStateOf(false) }
     var showDevice by remember { mutableStateOf(false) }
     var showPresets by remember { mutableStateOf(false) }
+    var showBtCurve by remember { mutableStateOf(false) }
     var showThemes by remember { mutableStateOf(false) }
     var adaptationResult by remember { mutableStateOf<String?>(null) }
     var showEditor by remember { mutableStateOf(false) }
@@ -232,15 +242,40 @@ private fun AuroraApp() {
     // when something is wrong, not a place you visit every day.
     var showDiag by remember { mutableStateOf(false) }
     var showShare by remember { mutableStateOf(false) }
+    // Which section the publish form should land in: "speaker" or "bt", set by the page switcher.
+    var shareOutput by remember { mutableStateOf("speaker") }
     var showIdentity by remember { mutableStateOf(false) }
     var showMyLikes by remember { mutableStateOf(false) }
     var showLogin by remember { mutableStateOf(false) }
+    // A screen that opens another screen has to wait for its own exit to finish, or both are on
+    // screen at half opacity and the two sets of text sit on top of each other.
+    var openDeviceAfterOnboarding by remember { mutableStateOf(false) }
+    var setupProfileAfterLogin by remember { mutableStateOf(false) }
     var showMyPosts by remember { mutableStateOf(false) }
     var showAdmin by remember { mutableStateOf(false) }
     // The community needs an account now, so the first launch of a signed-out install says so once.
     // It is a notice, not a wall: dismissing it leaves every other page working untouched.
     var showLoginHint by remember { mutableStateOf(!auth.loggedIn) }
+    // The profile step of a first sign-in. It is a page of its own that replaces the login sheet,
+    // never a second sheet on top of it.
+    var showProfileSetup by remember { mutableStateOf(false) }
+    // What the login interrupted, so the same place comes back afterwards: the publish form, or
+    // the curve the user was looking at. Nothing is published, liked or commented on the way back.
+    var pendingShareAfterAuth by remember { mutableStateOf(false) }
+    var pendingDetailAfterAuth by remember { mutableStateOf<Community.Item?>(null) }
     var detailItem by remember { mutableStateOf<Community.Item?>(null) }
+
+    // Hands the user back to whatever the sign-in interrupted: the publish form, or the curve they
+    // were reading. Both intents are cleared either way, so a later unrelated login starts clean
+    // and nothing is published, liked or commented on the way back.
+    fun resumeAfterAuth() {
+        val detail = pendingDetailAfterAuth
+        val publish = pendingShareAfterAuth
+        pendingDetailAfterAuth = null
+        pendingShareAfterAuth = false
+        if (publish) showShare = true
+        if (detail != null) detailItem = detail
+    }
     // The first launch always gets the explanation once. Afterwards it only returns when a fresh
     // boot probe says this device cannot work - that is a new fact, not a nag.
     var showOnboarding by remember {
@@ -284,6 +319,14 @@ private fun AuroraApp() {
             delay(2000)
             state.refresh()
         }
+    }
+
+    // The mixer value is not touched by the engine: re-assert it when the app starts (a reboot
+    // resets the amp register), when the master switch changes, and whenever the slider commits.
+    // Keyed on loaded too: before the first read the state still says 0 steps, and writing that
+    // then writing the stored value again a moment later forks su twice with no guaranteed order.
+    LaunchedEffect(state.hwGain, state.enabled, state.loaded) {
+        if (state.loaded) state.applyHwGain()
     }
 
     LaunchedEffect(Unit) {
@@ -339,7 +382,19 @@ private fun AuroraApp() {
             LaunchedEffect(pagerState.currentPage) { tab = pagerState.currentPage }
 
             var backProgress by remember { mutableFloatStateOf(0f) }
-            PredictiveBackHandler(enabled = ui.predictiveBack && tab != 0) { progress ->
+    // How far the visible page is scrolled, 0 at the top. Drives the status-bar band only.
+    var pageScroll by remember { mutableFloatStateOf(0f) }
+    val tabEdgeMoving by androidx.compose.animation.core.animateFloatAsState(
+        targetValue = if (pageScroll >= 1.5f) 1f else 0f,
+        animationSpec = androidx.compose.animation.core.tween(180),
+        label = "tabEdgeMotion"
+    )
+    val tabEdgeAlpha by androidx.compose.animation.core.animateFloatAsState(
+        targetValue = if (pageScroll > 0f) 1f else 0f,
+        animationSpec = androidx.compose.animation.core.tween(140),
+        label = "tabEdge"
+    )
+            PredictiveBackHandler(enabled = ui.predictiveBack && tab != 0 && !showAbout) { progress ->
                 try {
                     progress.collect { backProgress = it.progress }
                     pagerState.scrollToPage(0)
@@ -366,16 +421,16 @@ private fun AuroraApp() {
                     // Transparent so the generated background reaches the status bar; the
                     // scaffold used to paint its own surface over it.
                     containerColor = Color.Transparent
-                ) { inner ->
+                ) {
+                    CompositionLocalProvider(
+                        LocalShellBackdrop provides dockBackdrop,
+                        LocalReportPageScroll provides { progress -> pageScroll = progress }
+                    ) {
                     Column(
                         Modifier
                             .fillMaxSize()
                             .layerBackdrop(dockBackdrop)
                             .background(MiuixTheme.colorScheme.surface)
-                            // Only the top is padded: the bottom inset is left to the content so
-                            // the list scrolls underneath the gesture bar instead of stopping
-                            // above it.
-                            .padding(top = inner.calculateTopPadding())
                     ) {
                         HorizontalPager(
                             state = pagerState,
@@ -384,8 +439,12 @@ private fun AuroraApp() {
                             beyondViewportPageCount = 3,
                             modifier = Modifier.fillMaxSize()
                         ) { page ->
+                            CompositionLocalProvider(
+                                LocalPageActive provides (pagerState.currentPage == page)
+                            ) {
                             when (page) {
                                 0 -> TonePage(state, dark, scope, onOpenPresets = { showPresets = true },
+                                    onOpenBluetooth = { showBtCurve = true },
                                     onStatusClick = { showDiag = true })
                                 1 -> EqPage(
                                     state = state,
@@ -403,7 +462,19 @@ private fun AuroraApp() {
                                     dark = dark,
                                     scope = scope,
                                     active = tab == 2,
-                                    onOpenShare = { showShare = true },
+                                    onOpenShare = { output ->
+                                        // Remembered so the publish form opens on the same section
+                                        // the user was looking at when they tapped share.
+                                        shareOutput = output
+                                        if (auth.loggedIn) {
+                                            showShare = true
+                                        } else {
+                                            // Remembered so the publish form opens by itself once the
+                                            // account exists; nothing is published on the way.
+                                            pendingShareAfterAuth = true
+                                            showLogin = true
+                                        }
+                                    },
                                     onOpenDetail = { detailItem = it },
                                     onOpenLogin = { showLogin = true },
                                     onOpenAccount = { showIdentity = true },
@@ -420,7 +491,7 @@ private fun AuroraApp() {
                                     deviceSupported = profile.supported,
                                     onOpenDevice = { showDevice = true },
                                     onOpenThemes = { showThemes = true },
-                                    onFeedback = { showFeedback = true },
+                                    onOpenAbout = { showAbout = true },
                                     onOpenDiag = { showDiag = true },
                                     onOpenMyLikes = { showMyLikes = true },
                                     onOpenAccount = {
@@ -430,15 +501,22 @@ private fun AuroraApp() {
                                     onOpenLogin = { showLogin = true },
                                     onOpenMyPosts = { showMyPosts = true },
                                     onOpenAdmin = { showAdmin = true },
-                                    checking = updateChecking,
-                                    message = updateMessage,
-                                    onCheckUpdate = { runUpdateCheck(manual = true) },
                                     onStatusClick = { showDiag = true }
                                 )
-                            }
+                            }                            }
+
                         }
-                    }
+                    }                    }
+
                 }
+
+                // Outside the layer the pages are drawn into: a blur node nested in its own
+                // source makes the platform renderer recurse until it overflows.
+                StatusBarScrollEdge(
+                    backdrop = dockBackdrop,
+                    alpha = { tabEdgeAlpha },
+                    moving = { tabEdgeMoving }
+                )
 
                 AuroraBottomBar(
                     selected = tab,
@@ -485,7 +563,15 @@ private fun AuroraApp() {
                 )
             }
 
-            if (showOnboarding) {
+            MotionOverlay(
+                visible = showOnboarding,
+                onExited = {
+                    if (openDeviceAfterOnboarding) {
+                        openDeviceAfterOnboarding = false
+                        showDevice = true
+                    }
+                }
+            ) {
                 OnboardingPanel(
                     dark = dark,
                     profile = profile,
@@ -493,7 +579,7 @@ private fun AuroraApp() {
                     onOpenDevice = {
                         showOnboarding = false
                         prefs.edit().putBoolean("onboarding_done", true).apply()
-                        showDevice = true
+                        openDeviceAfterOnboarding = true
                     },
                     onDismiss = {
                         showOnboarding = false
@@ -502,22 +588,34 @@ private fun AuroraApp() {
                 )
             }
 
-            if (showDevice) {
+            MotionOverlay(visible = showDevice) {
                 DevicePanel(dark = dark, profile = profile) { showDevice = false }
             }
 
-            if (showPresets) {
+            MotionOverlay(visible = showPresets) {
                 PresetPanel(dark = dark, state = state, scope = scope) { showPresets = false }
             }
 
-            if (showThemes) {
+            MotionOverlay(visible = showBtCurve) {
+                BluetoothCurvePanel(
+                    state = state,
+                    dark = dark,
+                    onPick = { key ->
+                        showBtCurve = false
+                        scope.launch { state.updateBluetoothPreset(key) }
+                    },
+                    onDismiss = { showBtCurve = false }
+                )
+            }
+
+            MotionOverlay(visible = showThemes) {
                 ThemePanel(dark = dark, onPick = { id ->
                     prefs.edit().putString("theme_id", id).apply()
                     AuroraPalette.apply(id)
                 }) { showThemes = false }
             }
 
-            if (showEditor) {
+            MotionOverlay(visible = showEditor) {
                 EqEditorPanel(
                     dark = dark,
                     state = state,
@@ -527,7 +625,20 @@ private fun AuroraApp() {
                 ) { showEditor = false }
             }
 
-            if (showFeedback) {
+            MotionOverlay(visible = showAbout) {
+                AboutPanel(
+                    dark = dark,
+                    ui = ui,
+                    versionName = version.name,
+                    checking = updateChecking,
+                    message = updateMessage,
+                    onCheckUpdate = { runUpdateCheck(manual = true) },
+                    onFeedback = { showFeedback = true },
+                    onBack = { if (!showFeedback) showAbout = false }
+                )
+            }
+
+            MotionOverlay(visible = showFeedback) {
                 FeedbackSheet(
                     dark = dark,
                     submitting = feedbackSending,
@@ -555,10 +666,10 @@ private fun AuroraApp() {
                                     }
 
                                     is Feedback.SendResult.ServerError ->
-                                        "服务器拒绝了这次提交（HTTP ${sent.code}）。内容已写进本地日志，可以稍后再试，或直接把问题发到官网。"
+                                        "服务器拒绝了这次提交（HTTP ${sent.code}）。内容已写进本地日志，可稍后重试，或发到官网。"
 
                                     is Feedback.SendResult.NetworkError ->
-                                        "连不上服务器（${sent.reason}）。检查一下网络，或把问题发到官网。"
+                                        "连不上服务器（${sent.reason}）。检查网络，或发到官网。"
                                 }
                             } catch (t: Throwable) {
                                 feedbackResult = "提交时出错了（${t.javaClass.simpleName}），稍后再试。"
@@ -570,7 +681,7 @@ private fun AuroraApp() {
                 )
             }
 
-            if (showDiag) {
+            MotionOverlay(visible = showDiag) {
                 DiagPanel(
                     state = state,
                     dark = dark,
@@ -590,7 +701,7 @@ private fun AuroraApp() {
                             )
                             adaptationResult = if (ok) {
                                 AuroraLog.append(context, "adaptation", "submitted")
-                                "已提交。这条记录会带着参数级日志，作者能看到卡在哪一段。"
+                                "已提交，记录带着参数级日志，作者能看到卡在哪。"
                             } else {
                                 "提交失败，检查一下网络再试。"
                             }
@@ -600,11 +711,11 @@ private fun AuroraApp() {
                 )
             }
 
-            if (showShare) {
-                ShareSheet(state, community, scope, dark) { showShare = false }
+            MotionOverlay(visible = showShare) {
+                ShareSheet(state, community, scope, dark, output = shareOutput) { showShare = false }
             }
 
-            if (showIdentity) {
+            MotionOverlay(visible = showIdentity) {
                 AccountPanel(
                     auth = auth,
                     community = community,
@@ -614,7 +725,15 @@ private fun AuroraApp() {
                 ) { showIdentity = false }
             }
 
-            if (showLogin) {
+            MotionOverlay(
+                visible = showLogin,
+                onExited = {
+                    if (setupProfileAfterLogin) {
+                        setupProfileAfterLogin = false
+                        showProfileSetup = true
+                    }
+                }
+            ) {
                 LoginPanel(
                     auth = auth,
                     scope = scope,
@@ -627,12 +746,47 @@ private fun AuroraApp() {
                             community.resetForAuthChange()
                             community.refreshFeed()
                         }
+                        // A brand new account has no name and no picture yet. Ask once, once this
+                        // panel is off the screen, and let the profile page take over from it.
+                        if (needsProfileSetup(auth, prefs)) {
+                            setupProfileAfterLogin = true
+                        } else {
+                            resumeAfterAuth()
+                        }
                     },
-                    onDismiss = { showLogin = false }
+                    onDismiss = {
+                        // Backing out of the login drops whatever it was opened for: resuming a
+                        // half-finished intent later would surprise the user mid-tap.
+                        showLogin = false
+                        pendingShareAfterAuth = false
+                        pendingDetailAfterAuth = null
+                    }
                 )
             }
 
-            if (showMyPosts) {
+            MotionOverlay(visible = showProfileSetup) {
+                ProfileSetupPanel(
+                    auth = auth,
+                    scope = scope,
+                    dark = dark,
+                    onSaved = {
+                        // Recorded as answered as well: someone who filled this in has been through
+                        // the page, so a later "restore default avatar" must not summon it again.
+                        markProfileAsked(auth, prefs)
+                        showProfileSetup = false
+                        scope.launch { community.refreshFeed() }
+                        resumeAfterAuth()
+                    },
+                    onSkip = {
+                        // Written down per mailbox, so the same account is never asked twice.
+                        markProfileAsked(auth, prefs)
+                        showProfileSetup = false
+                        resumeAfterAuth()
+                    }
+                )
+            }
+
+            MotionOverlay(visible = showMyPosts) {
                 MyPostsPanel(
                     community = community,
                     scope = scope,
@@ -641,6 +795,8 @@ private fun AuroraApp() {
                 ) { showMyPosts = false }
             }
 
+            // A Dialog draws in its own window: the overlay primitive cannot animate it, and wrapping it
+            // only delays the same cut by 220 ms while the login panel opens behind it.
             if (showLoginHint) {
                 CommunityLoginHintDialog(
                     onLogin = {
@@ -651,7 +807,7 @@ private fun AuroraApp() {
                 )
             }
 
-            if (showAdmin) {
+            MotionOverlay(visible = showAdmin) {
                 AdminPanel(
                     auth = auth,
                     community = community,
@@ -661,26 +817,34 @@ private fun AuroraApp() {
                 ) { showAdmin = false }
             }
 
-            if (showMyLikes) {
+            MotionOverlay(visible = showMyLikes) {
                 MyLikesPanel(community, scope, dark, onOpenDetail = { detailItem = it }) {
                     showMyLikes = false
                 }
             }
 
-            detailItem?.let { item ->
-                CommunityDetailPanel(
-                    item = item,
-                    community = community,
-                    state = state,
-                    dark = dark,
-                    scope = scope,
-                    onNeedLogin = {
-                        detailItem = null
-                        showLogin = true
-                    },
-                    onDeleted = { detailItem = null },
-                    onDismiss = { detailItem = null }
-                )
+            // The detail page is the most used second-level screen in the app, and it was the one
+            // mount that still vanished in a single frame. rememberLastNonNull keeps the record
+            // on screen while the panel animates out.
+            MotionOverlay(visible = detailItem != null) {
+                rememberLastNonNull(detailItem)?.let { item ->
+                    CommunityDetailPanel(
+                        item = item,
+                        community = community,
+                        state = state,
+                        dark = dark,
+                        scope = scope,
+                        onNeedLogin = {
+                            // Keep the curve itself: after the account exists the user lands back
+                            // on it instead of on a feed they have to search through again.
+                            pendingDetailAfterAuth = item
+                            detailItem = null
+                            showLogin = true
+                        },
+                        onDeleted = { detailItem = null },
+                        onDismiss = { detailItem = null }
+                    )
+                }
             }
         }
     }
@@ -751,6 +915,7 @@ private fun TonePage(
     dark: Boolean,
     scope: kotlinx.coroutines.CoroutineScope,
     onOpenPresets: () -> Unit,
+    onOpenBluetooth: () -> Unit,
     onStatusClick: () -> Unit
 ) {
     val colors = MiuixTheme.colorScheme
@@ -779,19 +944,15 @@ private fun TonePage(
 
         AuroraGroup("当前曲线") {
             Column(Modifier.padding(Space.card)) {
-                androidx.compose.foundation.layout.Row(verticalAlignment = Alignment.CenterVertically) {
-                    Column(Modifier.weight(1f)) {
-                        Text(
-                            currentTitle,
-                            fontSize = 22.sp,
-                            fontWeight = FontWeight.Medium,
-                            color = colors.onSurface
-                        )
-                        // The note lives in the preset list below; repeating it here made the same
-                        // sentence appear twice on one screen.
-                    }
-                }
-                Spacer(Modifier.height(14.dp))
+                Text(
+                    currentTitle,
+                    fontSize = 22.sp,
+                    fontWeight = FontWeight.Medium,
+                    color = colors.onSurface
+                )
+                // The note lives in the preset list below; repeating it here made the same
+                // sentence appear twice on one screen.
+                Spacer(Modifier.height(12.dp))
                 // What the engine actually wrote, not the stored curve: strength, the equal-loudness
                 // tilt, the 6 dB preamp ceiling and the per-band caps all move the real curve away
                 // from the raw preset, and showing the raw one made the screen promise more boost
@@ -803,6 +964,10 @@ private fun TonePage(
                     colors.dividerLine,
                     showScale = true
                 )
+                // The same band ruler the equaliser page draws. One chart with a frequency axis on
+                // one page and an unlabelled one on the other is the same object telling two stories.
+                Spacer(Modifier.height(8.dp))
+                BandScale(colors.onSurfaceVariantSummary, state.engineBandHz ?: AudioEq.BAND_HZ)
             }
         }
 
@@ -812,7 +977,7 @@ private fun TonePage(
                 if (index > 0) RowDivider()
                 AuroraRow(
                     title = Presets.NAMES[index],
-                    summary = if (selected) null else Presets.NOTES[index],
+                    summary = Presets.NOTES[index],
                     leading = {
                         EqGlyph(
                             curve = Presets.curve(index),
@@ -820,7 +985,11 @@ private fun TonePage(
                         )
                     },
                     trailing = {
-                        CheckMark(selected)
+                        // The check keeps its 20dp slot whether or not it is drawn, so selecting a
+                        // preset no longer changes the row's height or the list's scroll position.
+                        Box(Modifier.size(20.dp), contentAlignment = Alignment.Center) {
+                            CheckMark(selected)
+                        }
                     },
                     onClick = { scope.launch { state.update(newPreset = key) } }
                 )
@@ -847,6 +1016,13 @@ private fun TonePage(
             }
             RowDivider()
             AuroraRow(
+                title = "蓝牙效果",
+                summary = btCurveName(state),
+                trailing = { ValueText(if (state.btPreset.isEmpty()) "跟随" else "更换") },
+                onClick = onOpenBluetooth
+            )
+            RowDivider()
+            AuroraRow(
                 title = "管理预设",
                 trailing = { ValueText("管理") },
                 onClick = onOpenPresets
@@ -855,6 +1031,71 @@ private fun TonePage(
 
         AuroraGroup("声场与响度") {
             AdvancedSettingsPanel(state = state, scope = scope)
+        }
+    }
+}
+
+/** The name shown for the Bluetooth curve; "跟随当前曲线" while nothing is chosen. */
+private fun btCurveName(state: AuroraState): String {
+    if (state.btPreset.isEmpty()) return "跟随当前曲线"
+    Presets.KEYS.indexOf(state.btPreset).let { index ->
+        if (index >= 0) return Presets.NAMES[index]
+    }
+    return state.userPresets.firstOrNull { it.id == state.btPreset }?.name ?: "跟随当前曲线"
+}
+
+/**
+ * Picks the curve that applies on Bluetooth routes only.
+ *
+ * <p>It is a preset picker rather than another EQ editor: the point is "use this curve when I plug
+ * in headphones", and a second hand-drawn curve would need its own storage, its own saved slot and
+ * its own explanation on the equaliser page.
+ *
+ * <p>Built on the same [PanelScaffold] every other second-level screen uses, so it carries the app
+ * surface colour, the shared header and predictive back instead of a hand-rolled dialog with its
+ * own background.
+ */
+@Composable
+private fun BluetoothCurvePanel(
+    state: AuroraState,
+    dark: Boolean,
+    onPick: (String) -> Unit,
+    onDismiss: () -> Unit
+) {
+    PanelScaffold(
+        dark = dark,
+        title = "蓝牙效果",
+        subtitle = "插上蓝牙耳机或音箱时改用这套曲线。不选就跟随当前曲线。",
+        onBack = onDismiss,
+        actions = {
+            PanelButton("关闭", dark, true, Modifier.weight(1f), onDismiss)
+        }
+    ) {
+        PanelCard(dark) {
+            AuroraRow(
+                title = "跟随当前曲线",
+                summary = "蓝牙也走现在这条，不做区分",
+                trailing = { CheckMark(state.btPreset.isEmpty()) },
+                onClick = { onPick("") }
+            )
+            Presets.KEYS.forEachIndexed { index, key ->
+                RowDivider()
+                AuroraRow(
+                    title = Presets.NAMES[index],
+                    summary = Presets.NOTES[index],
+                    trailing = { CheckMark(state.btPreset == key) },
+                    onClick = { onPick(key) }
+                )
+            }
+            state.userPresets.forEach { preset ->
+                RowDivider()
+                AuroraRow(
+                    title = preset.name,
+                    summary = bandSummary(preset.curve),
+                    trailing = { CheckMark(state.btPreset == preset.id) },
+                    onClick = { onPick(preset.id) }
+                )
+            }
         }
     }
 }
@@ -889,6 +1130,9 @@ internal fun CurvePreview(
     // teleporting. Six bands, six springs, one gesture.
     val live = rememberAnimatedBands(curve)
     val measurer = rememberTextMeasurer()
+    // Scale ticks are read, not just seen: the grid's hairline colour is far too faint for a number,
+    // so the labels take the metadata tone while the lines stay where they are.
+    val scaleInk = MiuixTheme.colorScheme.onSurfaceVariantSummary
     Canvas(
         modifier = Modifier
             .fillMaxWidth()
@@ -896,10 +1140,14 @@ internal fun CurvePreview(
     ) {
         val w = size.width
         val h = size.height
+        // Space for the dB ticks. The last band's dot sits on x = plotW, so drawing the labels
+        // inside the plot put them under the curve: a band near 0 dB hid the "0" completely.
+        val gutter = if (showScale) 30.dp.toPx() else 0f
+        val plotW = (w - gutter).coerceAtLeast(1f)
         val mid = h / 2f
         val inset = 3f
         val usable = h / 2f - inset
-        val step = w / (live.size - 1).coerceAtLeast(1)
+        val step = plotW / (live.size - 1).coerceAtLeast(1)
 
         // Horizontal grid at +12 / +6 / 0 / -6 / -12. The zero line is the one that matters: it is
         // what tells a cut from a boost at a glance.
@@ -909,7 +1157,7 @@ internal fun CurvePreview(
             drawLine(
                 color = if (level == 0f) grid else faint,
                 start = Offset(0f, y),
-                end = Offset(w, y),
+                end = Offset(plotW, y),
                 strokeWidth = if (level == 0f) 1.2f else 0.8f
             )
         }
@@ -920,11 +1168,13 @@ internal fun CurvePreview(
                 val label = if (db > 0f) "+" + db.toInt() else db.toInt().toString()
                 val layout = measurer.measure(
                     AnnotatedString(label),
-                    style = TextStyle(fontSize = 9.sp, color = grid)
+                    // 10sp: the metadata step from DESIGN.md. At 9sp the minus sign and the digit
+                    // ran together on a phone screen, which made -6 look like a different number.
+                    style = TextStyle(fontFamily = MiSans,fontSize = 10.sp, color = scaleInk)
                 )
                 drawText(
                     layout,
-                    topLeft = Offset(w - layout.size.width - 2.dp.toPx(), y - layout.size.height + 3.dp.toPx())
+                    topLeft = Offset(plotW + 4.dp.toPx(), y - layout.size.height + 3.dp.toPx())
                 )
             }
         }
@@ -996,7 +1246,9 @@ private fun BandScale(color: Color, hz: FloatArray = AudioEq.BAND_HZ) {
         hz.forEach { value ->
             Text(
                 bandLabel(value),
-                fontSize = 9.sp,
+                // Same 10sp metadata step as the chart's own dB ticks: these two are one axis and
+                // must not be set in two different sizes.
+                fontSize = 10.sp,
                 color = color,
                 textAlign = TextAlign.Center,
                 modifier = Modifier.weight(1f)
@@ -1032,7 +1284,9 @@ private fun EqPage(
         AuroraGroup("曲线") {
             Column(Modifier.padding(Space.card)) {
                 CurvePreview(draftCurve, colors.primary, colors.dividerLine, showScale = true)
-                Spacer(Modifier.height(6.dp))
+                // 8, not 6: the same gap the tone page puts under its chart, so the two charts sit
+                // on the same rhythm instead of being 2dp apart from each other.
+                Spacer(Modifier.height(8.dp))
                 BandScale(colors.onSurfaceVariantSummary, state.engineBandHz ?: AudioEq.BAND_HZ)
             }
         }
@@ -1175,7 +1429,7 @@ internal fun BandRow(
     onValueChange: (Float) -> Unit,
     onCommit: () -> Unit
 ) {
-    Column(Modifier.fillMaxWidth().padding(horizontal = Space.card, vertical = 6.dp)) {
+    Column(Modifier.fillMaxWidth().padding(horizontal = Space.card, vertical = 8.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Text(
                 label,
@@ -1195,7 +1449,9 @@ internal fun BandRow(
             }
             Text(
                 String.format(java.util.Locale.US, "%+.1f dB", value),
-                fontSize = 13.sp,
+                // 15sp is the row-title step; 13sp sat between two token sizes and read as a
+                // caption. The number is what a person drags for, so it gets the real size.
+                fontSize = 15.sp,
                 fontWeight = FontWeight.Medium,
                 color = if (kotlin.math.abs(value) < 0.05f) {
                     MiuixTheme.colorScheme.onSurfaceVariantSummary
@@ -1210,6 +1466,17 @@ internal fun BandRow(
             onValueChangeFinished = onCommit,
             valueRange = -12f..12f,
             steps = 23,
+            // The track fills from the left edge, so -1 dB already looked half full and a cut read
+            // as a boost. A key point at 0 is miuix's own affordance for a signed control: after it
+            // the sign is visible from the bar itself, not only from the number.
+            showKeyPoints = true,
+            keyPoints = listOf(0f),
+            // Two colours, because the dot sits on the empty track on one side of zero and on
+            // the filled track on the other: a muted tick outside, a notch cut into the fill inside.
+            colors = top.yukonga.miuix.kmp.basic.SliderDefaults.sliderColors(
+                keyPointColor = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                keyPointForegroundColor = MiuixTheme.colorScheme.surface
+            ),
             // Six of these stack in one card. At the default height the bars were slabs; the thumb
             // still gets a full-size touch target, only the drawing gets thinner.
             height = 22.dp
@@ -1251,17 +1518,17 @@ private fun DiagPanel(
         !profile.probed ->
             "检测不到音频引擎。多半是 LSPosed 里没启用，或者启用后没重启设备。"
         rejected ->
-            "系统拒绝了写入的某一频段。下面是它报的原始信息，申请适配会一起发回。"
+            "系统拒绝了某个频段。下面是它报的原始信息，申请适配会一起发回。"
         !profile.supported ->
             "音频链路和已验证的机型不同，现在开启不会有声音变化。"
         else ->
-            "六段参数都能写入。如果愿意，可以把这台机器的链路档案发回，作者做适配时会拿来对照。"
+            "六段参数都能写入。可以把链路档案发回，适配时会拿来对照。"
     }
 
     PanelScaffold(
         dark = dark,
         title = "诊断",
-        subtitle = "出问题时能自证：先说结论，再摊开回执、会话与链路。",
+        subtitle = "先给结论，再列回执、会话与链路。",
         onBack = onDismiss,
         actions = {
             PanelButton("关闭", dark, true, Modifier.weight(1f), onDismiss)
@@ -1373,7 +1640,7 @@ private fun DiagPanel(
                 Text("试听自检", fontSize = 16.sp, fontWeight = FontWeight.SemiBold, color = ink)
                 Spacer(Modifier.height(4.dp))
                 Text(
-                    "点一下会播放测试音，并把效果压掉 6 秒。听到一强一弱说明工作正常。",
+                    "点一下播放测试音，并把效果压掉 6 秒。听到一强一弱说明正常。",
                     fontSize = 13.sp, color = muted
                 )
                 Spacer(Modifier.height(12.dp))
@@ -1399,13 +1666,13 @@ private fun DiagPanel(
                         BandScale(muted, state.engineBandHz ?: AudioEq.BAND_HZ)
                         Spacer(Modifier.height(8.dp))
                         Text(
-                            "引擎当前下发到系统的增益，单位 dB，精度 0.1。",
+                            "引擎下发到系统的增益，单位 dB。",
                             fontSize = 11.sp,
                             color = muted
                         )
                     } else {
                         Text(
-                            "还没有写入记录。播一段音频，回到这里就能看到引擎实际下发的曲线。",
+                            "还没有写入记录。播一段音频再回来。",
                             fontSize = 12.sp,
                             lineHeight = 19.sp,
                             color = muted
@@ -1439,7 +1706,7 @@ private fun DiagPanel(
                 PaddedBlock {
                     if (state.engineLog.isEmpty()) {
                         Text(
-                            "还没有日志。播一段音频、切一次预设，这里就会出现最近 50 条状态变化。",
+                            "还没有日志。播一段音频或切一次预设，这里会出现最近 50 条状态变化。",
                             fontSize = 12.sp,
                             lineHeight = 19.sp,
                             color = muted
@@ -1489,7 +1756,7 @@ private fun SettingsPage(
     deviceSupported: Boolean,
     onOpenDevice: () -> Unit,
     onOpenThemes: () -> Unit,
-    onFeedback: () -> Unit,
+    onOpenAbout: () -> Unit,
     onOpenDiag: () -> Unit,
     onOpenMyLikes: () -> Unit,
     onOpenAccount: () -> Unit,
@@ -1497,14 +1764,9 @@ private fun SettingsPage(
     onOpenLogin: () -> Unit,
     onOpenMyPosts: () -> Unit,
     onOpenAdmin: () -> Unit,
-    checking: Boolean,
-    message: String?,
-    onCheckUpdate: () -> Unit,
     onStatusClick: () -> Unit
 ) {
-    val ink = Ink
     val muted = Muted
-    val accent = Accent
 
     AuroraPage(
         title = "设置",
@@ -1544,35 +1806,7 @@ private fun SettingsPage(
                 ToggleRow(
                     title = "预测性返回",
                     checked = ui.predictiveBack,
-                    dark = dark,
                     onChange = { ui.changePredictiveBack(it) }
-                )
-                RowDivider()
-                ToggleRow(
-                    title = "启动时检查更新",
-                    checked = ui.autoCheckUpdate,
-                    dark = dark,
-                    onChange = { ui.changeAutoCheckUpdate(it) }
-                )
-            }
-
-            AuroraGroup("金标联盟") {
-                val ctx = androidx.compose.ui.platform.LocalContext.current
-
-                AuroraRow(
-                    title = "已完成金标联盟适配",
-                    summary = "内存、界面与系统行为均通过",
-                    trailing = { ValueText("查看") },
-                    onClick = {
-                        runCatching {
-                            ctx.startActivity(
-                                android.content.Intent(
-                                    android.content.Intent.ACTION_VIEW,
-                                    android.net.Uri.parse("https://www.itgsa.com/")
-                                )
-                            )
-                        }
-                    }
                 )
             }
 
@@ -1591,21 +1825,6 @@ private fun SettingsPage(
                     dark = dark,
                     onClick = onOpenDiag
                 )
-            }
-
-            AuroraGroup("更新") {
-                EntryRow(
-                    title = "当前版本",
-                    detail = versionName,
-                    action = if (checking) "检查中" else "检查更新",
-                    dark = dark,
-                    onClick = { if (!checking) onCheckUpdate() },
-                    accentAction = true
-                )
-                if (message != null) {
-                    RowDivider()
-                    NoteText(message)
-                }
             }
 
             if (engineVersion > 0 && engineVersion != versionCode) {
@@ -1642,33 +1861,13 @@ private fun SettingsPage(
                 }
             }
 
-            AuroraGroup("反馈") {
+            AuroraGroup {
                 EntryRow(
-                    title = "反馈问题",
-                    action = "去反馈",
+                    title = "关于 AURORA",
+                    detail = versionName,
+                    action = "查看",
                     dark = dark,
-                    onClick = onFeedback,
-                    accentAction = true
-                )
-            }
-
-            AuroraGroup("创作者") {
-                PaddedBlock { CreatorCard(dark) }
-            }
-
-            AuroraGroup("关于") {
-                PaddedBlock { ProgramCard(dark, versionName) }
-            }
-
-            SectionCard {
-                Text("开源声明", fontSize = 12.sp, fontWeight = FontWeight.Medium, color = ink)
-                Spacer(Modifier.height(6.dp))
-                Text(
-                    "界面组件参考 MIUIX 与 KernelSU（GPL-3.0），液态玻璃折射效果来自 " +
-                        "AndroidLiquidGlass（Apache-2.0）。",
-                    fontSize = 11.sp,
-                    lineHeight = 17.sp,
-                    color = muted
+                    onClick = onOpenAbout
                 )
             }
         }
@@ -1676,11 +1875,10 @@ private fun SettingsPage(
 }
 
 @Composable
-private fun ToggleRow(
+internal fun ToggleRow(
     title: String,
     detail: String? = null,
     checked: Boolean,
-    dark: Boolean,
     onChange: (Boolean) -> Unit
 ) {
     AuroraRow(

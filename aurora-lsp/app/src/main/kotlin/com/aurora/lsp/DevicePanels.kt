@@ -1,12 +1,20 @@
 package com.aurora.lsp
 
+import android.animation.ValueAnimator
+import android.os.SystemClock
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.PredictiveBackHandler
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.AnimationState
 import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animateTo
+import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -34,13 +42,19 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.pointer.util.VelocityTracker
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.launch
 import top.yukonga.miuix.kmp.basic.Card
 import top.yukonga.miuix.kmp.theme.MiuixTheme
 import java.text.SimpleDateFormat
@@ -62,19 +76,42 @@ internal fun PanelScaffold(
     title: String,
     subtitle: String,
     onBack: () -> Unit,
-    actions: @Composable RowScope.() -> Unit,
+    actions: (@Composable RowScope.() -> Unit)? = null,
+    topBack: Boolean = false,
+    predictiveBack: Boolean = true,
     content: @Composable ColumnScope.() -> Unit
 ) {
     // Same predictive-back behaviour as the main pages: the sheet shrinks and rounds while the
     // gesture is in flight, so backing out of a second-level screen feels like leaving a place
     // rather than watching it vanish.
     var backProgress by remember { mutableFloatStateOf(0f) }
-    PredictiveBackHandler(enabled = true) { progress ->
+    val scope = rememberCoroutineScope()
+    var backReturn by remember { mutableStateOf<Job?>(null) }
+    BackHandler(enabled = !predictiveBack, onBack = onBack)
+    PredictiveBackHandler(enabled = predictiveBack) { progress ->
+        backReturn?.cancel()
+        val trackVelocity = topBack && ValueAnimator.areAnimatorsEnabled()
+        val velocity = if (trackVelocity) VelocityTracker() else null
         try {
-            progress.collect { backProgress = it.progress }
+            progress.collect { event ->
+                if (!topBack || trackVelocity) backProgress = event.progress
+                velocity?.addPosition(SystemClock.uptimeMillis(), Offset(event.progress, 0f))
+            }
             onBack()
-        } finally {
             backProgress = 0f
+        } catch (cancelled: CancellationException) {
+            if (velocity != null && backProgress > 0f) {
+                val initialVelocity = velocity.calculateVelocity().x.coerceIn(-4f, 4f)
+                backReturn = scope.launch {
+                    AnimationState(initialValue = backProgress, initialVelocity = initialVelocity)
+                        .animateTo(0f, spring(dampingRatio = Spring.DampingRatioNoBouncy, stiffness = 560f)) {
+                            backProgress = value.coerceIn(0f, 1f)
+                        }
+                }
+            } else {
+                backProgress = 0f
+            }
+            throw cancelled
         }
     }
     val ink = Ink
@@ -85,8 +122,10 @@ internal fun PanelScaffold(
 
     // Entrance: rises a little and fades in, the same settle the dock pages use. Without this
     // the sheet appeared instantly, which read as a different kind of screen.
-    val enter = remember { Animatable(0f) }
-    LaunchedEffect(Unit) { enter.animateTo(1f, tween(260, easing = FastOutSlowInEasing)) }
+    val enter = remember { Animatable(if (topBack) 1f else 0f) }
+    LaunchedEffect(Unit) {
+        if (!topBack) enter.animateTo(1f, tween(260, easing = FastOutSlowInEasing))
+    }
 
     Column(
         Modifier
@@ -103,32 +142,38 @@ internal fun PanelScaffold(
                 translationY = (1f - e) * 48.dp.toPx()
             }
             .background(surface)
-            .statusBarsPadding()
+            .then(if (topBack) Modifier else Modifier.statusBarsPadding())
             .navigationBarsPadding()
     ) {
-        Column(Modifier.padding(start = 22.dp, end = 22.dp, top = 16.dp, bottom = 10.dp)) {
-            Text(title, fontSize = 24.sp, fontWeight = FontWeight.SemiBold, color = ink)
-            Spacer(Modifier.height(6.dp))
-            Text(subtitle, fontSize = 13.sp, lineHeight = 19.sp, color = muted)
+        if (topBack) {
+            PanelScrollEdge(
+                title = title,
+                onBack = onBack,
+                modifier = Modifier.weight(1f),
+                content = content
+            )
+        } else {
+            Column(Modifier.padding(start = 22.dp, end = 22.dp, top = 16.dp, bottom = 10.dp)) {
+                Text(title, fontSize = 24.sp, fontWeight = FontWeight.SemiBold, color = ink)
+                Spacer(Modifier.height(6.dp))
+                Text(subtitle, fontSize = 13.sp, lineHeight = 19.sp, color = muted)
+            }
+            Column(
+                Modifier.weight(1f).verticalScroll(rememberScrollState()).padding(horizontal = 22.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Spacer(Modifier.height(4.dp))
+                content()
+                Spacer(Modifier.height(8.dp))
+            }
         }
-        Column(
-            Modifier
-                .weight(1f)
-                .verticalScroll(rememberScrollState())
-                .padding(horizontal = 22.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp)
-        ) {
-            Spacer(Modifier.height(4.dp))
-            content()
-            Spacer(Modifier.height(8.dp))
+        if (actions != null) {
+            Row(
+                Modifier.fillMaxWidth().padding(horizontal = 22.dp, vertical = 12.dp),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                content = actions
+            )
         }
-        Row(
-            Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 22.dp, vertical = 12.dp),
-            horizontalArrangement = Arrangement.spacedBy(10.dp),
-            content = actions
-        )
     }
 }
 
@@ -248,7 +293,7 @@ fun OnboardingPanel(
     val subtitle = when {
         ready -> "检测全部通过，可以开始调音了。"
         started -> "模块在系统里运行，但音频链路和已验证的机型不同。"
-        else -> "App 只是控制面板，真正处理声音的部分在系统进程里。"
+        else -> "App 只是控制面板，处理声音的在系统进程里。"
     }
 
     PanelScaffold(
@@ -276,13 +321,13 @@ fun OnboardingPanel(
                     Text("接下来", fontSize = 15.sp, fontWeight = FontWeight.Medium, color = ink)
                     Spacer(Modifier.height(8.dp))
                     Text(
-                        "去「音效」页挑一个预设。播放任何音频时曲线会自动挂到那条会话上，" +
-                            "暂停、切歌都不会残留，恢复播放会自己接上。",
+                        "去「音效」页挑一个预设，播放时曲线会挂到那条会话上，" +
+                            "暂停、切歌不残留。",
                         fontSize = 13.sp, lineHeight = 20.sp, color = muted
                     )
                     Spacer(Modifier.height(8.dp))
                     Text(
-                        "想确认真的生效了，去「诊断」页放一段测试音：听到一强一弱就是通了。",
+                        "想确认生效，去「诊断」页放测试音：听到一强一弱就是通了。",
                         fontSize = 13.sp, lineHeight = 20.sp, color = muted
                     )
                 }
@@ -298,13 +343,12 @@ fun OnboardingPanel(
                     )
                     Spacer(Modifier.height(8.dp))
                     Text(
-                        "开关可以打开，界面也会正常响应，但这台机器的音频链路上不会有声音变化——" +
-                            "所以不会假装它生效了。",
+                        "开关能打开，界面也正常，但这台机器的音频链路不会有声音变化。",
                         fontSize = 13.sp, lineHeight = 20.sp, color = muted
                     )
                     Spacer(Modifier.height(8.dp))
                     Text(
-                        "机型和完整链路档案已经自动发回。作者拿到之后才能做针对性适配。",
+                        "机型和链路档案已自动发回，作者据此做适配。",
                         fontSize = 13.sp, lineHeight = 20.sp, color = muted
                     )
                 }
@@ -319,7 +363,7 @@ fun OnboardingPanel(
                     StepRow("3", "重启手机", dark)
                     Spacer(Modifier.height(10.dp))
                     Text(
-                        "只做前两步不重启，模块不会进入系统进程。重启后回到这里点「重新检测」。",
+                        "只做前两步不重启，模块不会进入系统进程。重启后回来点「重新检测」。",
                         fontSize = 12.sp,
                         lineHeight = 19.sp,
                         color = muted
@@ -327,7 +371,7 @@ fun OnboardingPanel(
                 }
                 PanelCard(dark) {
                     Text(
-                        "如果三步都做了还是这样，多半是系统把模块拦住了。点下面的按钮看检测停在哪一步。",
+                        "三步都做了还是这样，多半是系统拦住了模块。点下面按钮看停在哪一步。",
                         fontSize = 13.sp,
                         lineHeight = 20.sp,
                         color = muted
@@ -356,9 +400,9 @@ fun DevicePanel(
         dark = dark,
         title = "设备适配",
         subtitle = if (profile.probed) {
-            "模块启动时在系统进程里做的自检，整理自上次开机。"
+            "模块开机时在系统进程里的自检。"
         } else {
-            "还没有检测记录——模块没有在系统里运行过。"
+            "还没有检测记录，模块没在系统里运行过。"
         },
         onBack = onDismiss,
         actions = {

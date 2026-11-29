@@ -24,6 +24,7 @@ import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.State
 import androidx.compose.runtime.derivedStateOf
@@ -58,6 +59,7 @@ import androidx.compose.ui.semantics.onClick
 import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.util.fastCoerceIn
@@ -93,6 +95,13 @@ import kotlin.math.sin
 
 val LocalFloatingBottomBarTabScale = staticCompositionLocalOf { { 1f } }
 
+/**
+ * The indicator's live position in tab units. Content that should move with the finger rather than
+ * only at commit (the page-top output switch leans its labels toward the block) reads it inside a
+ * `graphicsLayer` block. The dock's items never read it, so their behaviour is unchanged.
+ */
+val LocalFloatingBottomBarProgress = staticCompositionLocalOf<() -> Float> { { 0f } }
+
 private val iosIndicatorSpecular: Highlight = Highlight(
     width = 1.dp,
     alpha = 1f,
@@ -118,6 +127,9 @@ private const val LIGHT_REF_X = 0.5f
 private const val LIGHT_REF_Y = 0.7f
 private const val GRAVITY_DIR_THRESHOLD_SQ = 0.01f // |g_xy| > 0.1, ≈ 6° tilt
 private const val GRAVITY_ANGLE_STEP_RAD = (3.0 * PI / 180.0).toFloat()
+
+/** How much the droplet grows on press, at any bar height: 78 − 56 on the dock. */
+private val PressSwell = 22.dp
 
 /** Tracks gravity for a `dualPeak` highlight's primary light, with an extra UV-clockwise offset on top. */
 @Composable
@@ -211,12 +223,24 @@ fun FloatingBottomBar(
     tabsCount: Int,
     isBlurEnabled: Boolean = true,
     /**
+     * Total bar height. The indicator and the labels are inset 4dp top and bottom, so a caller that
+     * needs a shorter bar gets the same concentric geometry rather than a body carrying its own
+     * inset. The bottom dock leaves this at its default.
+     */
+    height: Dp = 64.dp,
+    /**
      * When supplied, the indicator follows this value — the pager's real scroll position — instead
      * of running its own animation. Droplet and page then occupy the same fraction on every frame,
      * so a tab change reads as one movement rather than two animations that happen to overlap.
      * Dragging still owns the indicator while a finger is down.
      */
     progressOverride: (() -> Float)? = null,
+    /**
+     * Claim horizontal drags for this bar instead of letting an enclosing pager take them. Only the
+     * page-top switch inside a four-tab pager needs it; the dock is not inside one, so the default
+     * leaves every existing pointer behaviour untouched.
+     */
+    dragConsumption: Boolean = false,
     content: @Composable RowScope.((Int) -> Unit) -> Unit
 ) {
     val isInDark = isInDarkTheme()
@@ -234,6 +258,12 @@ fun FloatingBottomBar(
 
     val tabsBackdrop = rememberLayerBackdrop()
     val density = LocalDensity.current
+    // 4dp of inset above and below the bar: 64 − 8 = 56 is where the dock's inner height has always
+    // come from, so a shorter bar gets the same concentric geometry instead of a second inset rule.
+    val itemHeight = height - 8.dp
+    // The droplet swells by a fixed 22dp on press (78 − 56 on the dock). Keep that physical amount
+    // when the bar is shorter, so pressing feels the same at either height.
+    val pressedScale = with(density) { (itemHeight.toPx() + PressSwell.toPx()) / itemHeight.toPx() }
     val isLtr = LocalLayoutDirection.current == LayoutDirection.Ltr
     val animationScope = rememberCoroutineScope()
 
@@ -265,14 +295,15 @@ fun FloatingBottomBar(
             .coerceIn(0, tabsCount - 1)
     }
 
-    val dampedDragAnimation = remember(animationScope, tabsCount, density, isLtr) {
+    val dampedDragAnimation = remember(animationScope, tabsCount, density, isLtr, itemHeight, dragConsumption) {
         DampedDragAnimation(
             animationScope = animationScope,
             initialValue = selectedIndex.toFloat(),
             valueRange = 0f..(tabsCount - 1).toFloat(),
             visibilityThreshold = 0.001f,
             initialScale = 1f,
-            pressedScale = 78f / 56f,
+            pressedScale = pressedScale,
+            consumeDrags = dragConsumption,
             canDrag = { offset ->
                 offset.x in 0f..totalWidthPx
             },
@@ -316,6 +347,14 @@ fun FloatingBottomBar(
             if (progressOverride == null) {
                 dampedDragAnimation.animateToValue(selectedIndex.toFloat())
             }
+        }
+    }
+
+    // Only a bar that can claim a drag can also lose one: the page it sits on can go away while the
+    // finger is still down, and then neither onDragEnd nor onDragCancel ever runs.
+    if (dragConsumption) {
+        DisposableEffect(Unit) {
+            onDispose { dampedDragAnimation.abandon() }
         }
     }
 
@@ -413,11 +452,14 @@ fun FloatingBottomBar(
                     } else Modifier
                 )
                 .then(dampedDragAnimation.modifier)
-                .height(64.dp)
+                .height(height)
                 .padding(4.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            CompositionLocalProvider(LocalContentColor provides tabContentColor) {
+            CompositionLocalProvider(
+                LocalContentColor provides tabContentColor,
+                LocalFloatingBottomBarProgress provides { currentProgress() }
+            ) {
                 content(::activateTab)
             }
         }
@@ -428,6 +470,7 @@ fun FloatingBottomBar(
                     lerp(1f, 1.2f, dampedDragAnimation.pressProgress)
                 },
                 LocalContentColor provides accentColor,
+                LocalFloatingBottomBarProgress provides { currentProgress() },
             ) {
                 Row(
                     Modifier
@@ -449,7 +492,7 @@ fun FloatingBottomBar(
                             onDrawSurface = { drawRect(containerColor) },
                         )
                         .then(interactiveHighlight.modifier)
-                        .height(56.dp)
+                        .height(itemHeight)
                         .padding(horizontal = 4.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     content = { content(::activateTab) }
@@ -503,7 +546,7 @@ fun FloatingBottomBar(
                                 alpha = dampedDragAnimation.pressProgress,
                             )
                         }
-                        .height(56.dp)
+                        .height(itemHeight)
                         .width(tabWidthDp)
                 )
             } else {
@@ -516,17 +559,20 @@ fun FloatingBottomBar(
                         }
                         .clip(pillShape)
                         .background(accentColor.copy(alpha = 0.15f), pillShape)
-                        .height(56.dp)
+                        .height(itemHeight)
                         .width(tabWidthDp),
                     contentAlignment = Alignment.CenterStart,
                 ) {
-                    CompositionLocalProvider(LocalContentColor provides accentColor) {
+                    CompositionLocalProvider(
+                        LocalContentColor provides accentColor,
+                        LocalFloatingBottomBarProgress provides { currentProgress() }
+                    ) {
                         Row(
                             Modifier
                                 .clearAndSetSemantics {}
                                 .wrapContentWidth(align = Alignment.Start, unbounded = true)
                                 .requiredWidth(with(density) { (totalWidthPx - 8.dp.toPx()).toDp() })
-                                .height(56.dp)
+                                .height(itemHeight)
                                 .graphicsLayer {
                                     val progressOffset = currentProgress() * tabWidthPx
                                     translationX = if (isLtr) -progressOffset else progressOffset

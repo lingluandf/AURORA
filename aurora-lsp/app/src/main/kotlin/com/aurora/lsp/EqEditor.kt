@@ -57,9 +57,9 @@ fun EqEditorPanel(
         dark = dark,
         title = if (creating) "新建一条曲线" else "调整当前曲线",
         subtitle = if (creating) {
-            "拖到满意为止，起个名字保存，它会出现在「我的预设」里。"
+            "拖到满意，命名保存后出现在「我的预设」。"
         } else {
-            "改动会立刻生效。想留一份就回来点「新建」，另存一条。"
+            "改动立刻生效。想留一份就点「新建」另存。"
         },
         onBack = onDismiss,
         actions = {
@@ -98,7 +98,7 @@ fun EqEditorPanel(
                         value = name,
                         onValueChange = { if (it.length <= 24) name = it },
                         singleLine = true,
-                        textStyle = TextStyle(fontSize = 15.sp, color = ink),
+                        textStyle = TextStyle(fontFamily = MiSans,fontSize = 15.sp, color = ink),
                         decorationBox = { inner ->
                             if (name.isEmpty()) {
                                 Text(
@@ -146,7 +146,7 @@ fun EqEditorPanel(
 
         PanelCard(dark) {
             Text(
-                "80 Hz 管低频冲击，200 和 500 Hz 是容易发浑的区间，抬高它们只会让声音糊。"
+                "80 Hz 管低频冲击；200、500 Hz 抬高只会发浑。"
                     + "相邻两段差得太多，听起来会像被硬拽过。",
                 fontSize = 12.sp,
                 lineHeight = 19.sp,

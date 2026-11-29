@@ -35,3 +35,12 @@ Thumbs.db
 *.log
 # ---- ¸ùÄ¿Â¼ÁÙÊ±½ØÍ¼ ----
 /*.png
+
+# MiSans is bundled into the APK under its licence; the raw font may not be redistributed
+# on its own, so it is not committed. Copy it back with:
+#   adb pull /product/fonts/MiSansVF.ttf aurora-lsp/app/src/main/res/font/misans_vf.ttf
+aurora-lsp/app/src/main/res/font/
+
+# local agent bookkeeping
+Task
+tasks/

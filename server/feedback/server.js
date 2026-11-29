@@ -26,12 +26,14 @@ const MAX_PER_WINDOW = 30;
 const DEVICE_FIELDS = [
   'kind', 'stage', 'stageLabel', 'reason', 'model', 'soc', 'sdk', 'miui',
   'effects', 'outputs', 'route', 'versionCode', 'versionName', 'probedAt', 'backend', 'backendMessage', 'bandHz',
+  'adaptCurve', 'adaptPreset', 'adaptStrength', 'adaptSpread', 'adaptLoudness', 'adaptPack', 'adaptApplied', 'adaptHwGain',
   'anonId'
 ];
 
 const REPORT_FIELDS = [
   'kind', 'problem', 'text', 'model', 'sdk', 'miui', 'versionCode',
-  'versionName', 'anonId'
+  'versionName', 'adaptCurve', 'adaptPreset', 'adaptStrength', 'adaptSpread', 'adaptLoudness', 'adaptPack', 'adaptApplied', 'adaptHwGain',
+  'anonId'
 ];
 
 fs.mkdirSync(DATA_DIR, { recursive: true });

@@ -35,15 +35,12 @@ public final class AudioEq {
     private static Method hasControl;
     private static Method release;
     private static String resolveError;
-
-    // LoudnessEnhancer
-    private static Constructor<?> leCtor;
-    private static Method leSetTargetGain;
-    private static Method leSetEnabled;
-    private static Method leRelease;
+    /** Why the limiter class could not be reflected at all; null when it resolved. */
+    private static String limiterSetupError;
+    /** Why the limiter is not on the chain right now, or null when it is. */
+    private static String limiterProblem;
 
     private Object effect;
-    private Object loudnessEnhancer;
     private int bandCount;
     private String lastError = "";
     private String signature = "";
@@ -114,7 +111,8 @@ public final class AudioEq {
             limiterCtor = limiter.getConstructor(boolean.class, boolean.class, int.class,
                     float.class, float.class, float.class, float.class, float.class);
                 setLimiterAll = dp.getMethod("setLimiterAllChannelsTo", limiter);
-            } catch (Throwable ignored) {
+            } catch (Throwable error) {
+                limiterSetupError = describe(error);
             }
             try {
                 Class<?> mbcBand = Class.forName("android.media.audiofx.DynamicsProcessing$MbcBand");
@@ -127,20 +125,6 @@ public final class AudioEq {
             return true;
         } catch (Throwable error) {
             resolveError = describe(error);
-            return false;
-        }
-    }
-
-    private static synchronized boolean resolveLoudness() {
-        if (leCtor != null) return true;
-        try {
-            Class<?> le = Class.forName("android.media.audiofx.LoudnessEnhancer");
-            leCtor = le.getConstructor(int.class, int.class);
-            leSetTargetGain = le.getMethod("setTargetGain", int.class);
-            leSetEnabled = le.getMethod("setEnabled", boolean.class);
-            leRelease = le.getMethod("release");
-            return true;
-        } catch (Throwable ignored) {
             return false;
         }
     }
@@ -168,6 +152,9 @@ public final class AudioEq {
             bandCount = (Integer) preEq.getClass().getMethod("getBandCount").invoke(preEq);
             if (!Boolean.TRUE.equals(hasControl.invoke(effect))) {
                 lastError = "no control over session " + session;
+                // The effect was already constructed: the caller drops this object on false, so
+                // leaving it open leaks one effect slot per attempt and the chain runs dry.
+                close();
                 return false;
             }
             // The effect comes up enabled with AOSP default stages. Take it offline until the
@@ -178,21 +165,18 @@ public final class AudioEq {
             } catch (Throwable ignored) {
             }
             enableLimiter();
-            openLoudness(session);
-            return bandCount > 0;
+            if (bandCount <= 0) {
+                lastError = "no equaliser bands on session " + session;
+                close();
+                return false;
+            }
+            return true;
         } catch (Throwable error) {
             lastError = describe(error);
-            effect = null;
+            // Same leak as the branches above: the effect exists by now, and the caller drops
+            // this object on false without ever releasing it.
+            close();
             return false;
-        }
-    }
-
-    private void openLoudness(int session) {
-        if (!resolveLoudness()) return;
-        try {
-            loudnessEnhancer = leCtor.newInstance(0, session);
-        } catch (Throwable ignored) {
-            loudnessEnhancer = null;
         }
     }
 
@@ -211,7 +195,7 @@ public final class AudioEq {
      * @param bandHz active band table: the device pack's or the engine's fallback, not necessarily
      *               the compiled-in {@link #BAND_HZ}.
      */
-    public synchronized boolean apply(float[] gains, float[] spread, int loudnessMillibels,
+    public synchronized boolean apply(float[] gains, float[] spread,
                                       boolean enabledStage, float[] bandHz) {
         if (effect == null || bandHz == null) return false;
         try {
@@ -259,16 +243,6 @@ public final class AudioEq {
             } catch (Throwable error) {
                 lastError = "setEnabled(" + enabledStage + "): " + describe(error);
                 return false;
-            }
-
-
-            // LoudnessEnhancer: boosts perceived loudness without raising peaks.
-            if (loudnessEnhancer != null && leSetTargetGain != null) {
-                try {
-                    leSetTargetGain.invoke(loudnessEnhancer, loudnessMillibels);
-                    leSetEnabled.invoke(loudnessEnhancer, true);
-                } catch (Throwable ignored) {
-                }
             }
 
             return true;
@@ -335,11 +309,7 @@ public final class AudioEq {
         if (effect != null) {
             try { release.invoke(effect); } catch (Throwable ignored) {}
         }
-        if (loudnessEnhancer != null) {
-            try { leRelease.invoke(loudnessEnhancer); } catch (Throwable ignored) {}
-        }
         effect = null;
-        loudnessEnhancer = null;
         bandCount = 0;
         lastMbc = null;
         mbcBroken = false;
@@ -351,22 +321,31 @@ public final class AudioEq {
         return lastError;
     }
 
-    public synchronized boolean isOpen() {
-        if (effect == null) return false;
-        try {
-            return Boolean.TRUE.equals(hasControl.invoke(effect));
-        } catch (Throwable error) {
-            return false;
-        }
+    /**
+     * Why the limiter is not in the chain, or null when it is.
+     *
+     * <p>Silence here is what hid the 1.3.1 bug for three releases: the constructor lookup threw,
+     * the catch swallowed it, and every device quietly ran AOSP's default brickwall instead. The
+     * engine now puts this into the rolling log so a failure is visible without a bug report.
+     */
+    public static synchronized String limiterProblem() {
+        return limiterProblem;
     }
 
     private void enableLimiter() {
-        if (effect == null || limiterCtor == null || setLimiterAll == null) return;
+        if (effect == null) return;
+        if (limiterCtor == null || setLimiterAll == null) {
+            limiterProblem = limiterSetupError == null
+                    ? "limiter class not found" : limiterSetupError;
+            return;
+        }
         try {
             Object limiter = limiterCtor.newInstance(true, true, 0, limiterAttackMs,
                     limiterReleaseMs, limiterRatio, limiterThreshold, 0f);
             setLimiterAll.invoke(effect, limiter);
-        } catch (Throwable ignored) {
+            limiterProblem = null;
+        } catch (Throwable error) {
+            limiterProblem = describe(error);
         }
     }
 

@@ -1,9 +1,17 @@
 package com.aurora.lsp
 
+import android.animation.ValueAnimator
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.widget.Toast
 import android.content.Intent
 import android.graphics.BitmapFactory
 import android.net.Uri
-import top.yukonga.miuix.kmp.theme.MiuixTheme
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -12,8 +20,6 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.aspectRatio
-import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
@@ -23,16 +29,23 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.remember
+import kotlinx.coroutines.delay
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
@@ -40,9 +53,178 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.compose.foundation.Canvas
+import androidx.compose.ui.util.lerp
+import top.yukonga.miuix.kmp.theme.MiuixTheme
 
 private const val BLOG_URL = "https://lingluandf.online"
+private const val WECHAT_GROUP_ID = "x080814OwO"
+private const val GOLD_STANDARD_URL = "https://www.itgsa.com/"
+private val aboutWaveHeights = floatArrayOf(0.31f, 0.56f, 0.82f, 0.66f, 0.42f, 0.27f)
+
+@Composable
+internal fun AboutPanel(
+    dark: Boolean,
+    ui: UiPrefs,
+    versionName: String,
+    checking: Boolean,
+    message: String?,
+    onCheckUpdate: () -> Unit,
+    onFeedback: () -> Unit,
+    onBack: () -> Unit
+) {
+    val context = LocalContext.current
+    var copied by remember { mutableStateOf(false) }
+    var taps by remember { mutableIntStateOf(0) }
+    LaunchedEffect(taps) {
+        if (taps == 0) return@LaunchedEffect
+        copied = true
+        delay(1600)
+        copied = false
+    }
+    PanelScaffold(
+        dark = dark,
+        title = "关于 AURORA",
+        subtitle = "",
+        onBack = onBack,
+        topBack = true,
+        predictiveBack = ui.predictiveBack
+    ) {
+        AboutHero(versionName)
+
+        AuroraGroup("软件更新") {
+            AuroraRow(
+                title = if (checking) "正在检查更新" else "检查更新",
+                onClick = if (checking) null else onCheckUpdate
+            )
+            if (message != null) {
+                RowDivider()
+                NoteText(message)
+            }
+            RowDivider()
+            ToggleRow(
+                title = "启动时检查更新",
+                checked = ui.autoCheckUpdate,
+                onChange = ui::changeAutoCheckUpdate
+            )
+        }
+
+        AuroraGroup("组织号") {
+            AuroraRow(
+                title = "微信群联系号",
+                summary = WECHAT_GROUP_ID,
+                trailing = { ValueText(if (copied) "已复制" else "复制", accent = !copied) },
+                onClick = {
+                    context.getSystemService(ClipboardManager::class.java)
+                        ?.setPrimaryClip(ClipData.newPlainText("微信群联系号", WECHAT_GROUP_ID))
+                    // The copy does land, but the platform confirmation is suppressed on this ROM and
+                    // the clipboard itself is invisible, so the row has to say what happened.
+                    Toast.makeText(context, "已复制微信群联系号", Toast.LENGTH_SHORT).show()
+                    // Keyed on the tap count: a second tap restarts the window instead of letting the
+                    // first timer switch the row back early.
+                    taps++
+                }
+            )
+        }
+
+        AuroraGroup("反馈") {
+            AuroraRow(
+                title = "反馈问题",
+                trailing = { ValueText("去反馈") },
+                onClick = onFeedback
+            )
+        }
+
+        AuroraGroup("软件资料") {
+            PaddedBlock { ProgramDetails(dark) }
+        }
+
+        AuroraGroup("创作者") {
+            PaddedBlock { CreatorCard() }
+        }
+
+        AuroraGroup("金标联盟") {
+            AuroraRow(
+                title = "已完成金标联盟适配",
+                summary = "内存、界面与系统行为均通过",
+                trailing = { ValueText("查看") },
+                onClick = {
+                    runCatching {
+                        context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(GOLD_STANDARD_URL)))
+                    }
+                }
+            )
+        }
+
+        AuroraGroup("开源声明") {
+            NoteText(
+                "界面组件参考 MIUIX 与 KernelSU（GPL-3.0），液态玻璃折射效果来自 " +
+                    "AndroidLiquidGlass（Apache-2.0）。"
+            )
+            NoteText("字体：MiSans（小米科技有限责任公司，MiSans 字体知识产权许可协议）。")
+        }
+    }
+}
+
+@Composable
+private fun AboutHero(versionName: String) {
+    val animationsEnabled = remember { ValueAnimator.areAnimatorsEnabled() }
+    val progress = remember { Animatable(if (animationsEnabled) 0f else 1f) }
+    val accent = Accent
+    val textColor = Ink
+    val muted = Muted
+    val background = MiuixTheme.colorScheme.surfaceContainer
+
+    LaunchedEffect(animationsEnabled) {
+        if (animationsEnabled) progress.animateTo(1f, tween(900, easing = LinearEasing))
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(Radius.card))
+            .background(background)
+            .padding(vertical = 20.dp, horizontal = 12.dp),
+        horizontalAlignment = Alignment.CenterHorizontally
+    ) {
+        Canvas(Modifier.width(144.dp).height(76.dp)) {
+            val fraction = progress.value
+            val stroke = Stroke(4.dp.toPx(), cap = StrokeCap.Round)
+            val wave = Path()
+            aboutWaveHeights.forEachIndexed { index, height ->
+                val settle = FastOutSlowInEasing.transform(
+                    ((fraction - index * 0.044f) / 0.78f).coerceIn(0f, 1f)
+                )
+                val x = center.x + (index - 2.5f) * size.width * lerp(0.165f, 0.108f, settle)
+                val half = size.height * height * lerp(0.26f, 0.5f, settle)
+                val bend = size.width * (1f - settle) * 0.12f
+                val y = center.y + (2.5f - index) * size.height * (1f - settle) * 0.095f
+                wave.reset()
+                wave.moveTo(x - bend, y + half)
+                wave.cubicTo(x + bend, y + half * 0.45f, x - bend, y - half * 0.45f, x + bend, y - half)
+                drawPath(wave, accent.copy(alpha = lerp(0.28f, 1f, settle)), style = stroke)
+            }
+        }
+        Spacer(Modifier.height(8.dp))
+        Text(
+            "AURORA",
+            color = textColor,
+            fontSize = 29.sp,
+            fontWeight = FontWeight.SemiBold,
+            letterSpacing = 2.sp
+        )
+        Text(
+            versionName,
+            modifier = Modifier.padding(top = 4.dp).graphicsLayer {
+                val settle = FastOutSlowInEasing.transform(
+                    ((progress.value - 0.32f) / 0.68f).coerceIn(0f, 1f)
+                )
+                translationY = 6.dp.toPx() * (1f - settle)
+            },
+            fontSize = 14.sp,
+            color = muted
+        )
+    }
+}
 
 @Composable
 private fun rememberAsset(name: String): ImageBitmap? {
@@ -56,7 +238,7 @@ private fun rememberAsset(name: String): ImageBitmap? {
 
 /** Avatar, name and the one-line bio, with a way out to the blog. */
 @Composable
-fun CreatorCard(dark: Boolean) {
+private fun CreatorCard() {
     val ink = Ink
     val muted = Muted
     val accent = Accent
@@ -133,100 +315,26 @@ fun CreatorCard(dark: Boolean) {
     }
 }
 
-/** The program's own card: banner, one-line pitch, and where the module sits in the audio path. */
 @Composable
-fun ProgramCard(dark: Boolean, versionName: String) {
-    val ink = Ink
+private fun ProgramDetails(dark: Boolean) {
     val muted = Muted
-    val accent = Accent
-
-    val banner = rememberAsset("ambient.webp")
 
     Column(Modifier.fillMaxWidth()) {
-        Box(
-            Modifier
-                .fillMaxWidth()
-                .aspectRatio(2.6f)
-                .clip(RoundedCornerShape(Radius.block))
-                .background(MiuixTheme.colorScheme.surfaceContainerHighest)
-        ) {
-            if (banner != null) {
-                Image(
-                    bitmap = banner,
-                    contentDescription = null,
-                    contentScale = ContentScale.Crop,
-                    // Same reason as the avatar: its own layer keeps the bitmap anchored to the
-                    // node instead of being replayed at the layer's origin.
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .graphicsLayer()
-                )
-                // A tone shift inside one neutral, so the white wordmark stays readable over
-                // whatever part of the artwork sits under it.
-                Box(
-                    Modifier
-                        .fillMaxSize()
-                        .background(
-                            Brush.horizontalGradient(
-                                listOf(Color(0xE60B0F16), Color(0x330B0F16))
-                            )
-                        )
-                )
-            } else {
-                EqGlyph(
-                    curve = Presets.curve(2),
-                    color = MiuixTheme.colorScheme.onSurface.copy(alpha = 0.12f),
-                    height = 44.dp,
-                    modifier = Modifier
-                        .align(Alignment.CenterEnd)
-                        .padding(end = 20.dp)
-                        .width(120.dp)
-                )
-            }
-            Column(
-                Modifier
-                    .align(Alignment.CenterStart)
-                    .padding(start = 16.dp, end = 16.dp)
-            ) {
-                Text(
-                    "AURORA",
-                    fontSize = 22.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    color = if (banner != null) Color.White else MiuixTheme.colorScheme.onSurface
-                )
-                Text(
-                    "按播放会话挂载的多段均衡叠加",
-                    fontSize = 11.sp,
-                    color = if (banner != null) Color.White.copy(alpha = 0.72f)
-                    else MiuixTheme.colorScheme.onSurfaceVariantSummary,
-                    modifier = Modifier.padding(top = 2.dp)
-                )
-            }
-        }
-
-        Spacer(Modifier.height(14.dp))
         Text(
-            "系统均衡器在音轨末端处理 PCM，AURORA 把一套自己设计的曲线挂到每个正在播放的会话上。" +
-                "关掉即回到原厂链路，不改动 /odm 配置、不重启音频服务、不更换系统文件。",
+            "AURORA 将均衡曲线挂到播放会话上，为系统音频叠加调音。",
             fontSize = 12.sp,
             lineHeight = 19.sp,
             color = muted
         )
         Spacer(Modifier.height(8.dp))
         Text(
-            "只在小米 17 系列上验证过。其它品牌没有测试，不保证能用。",
+            "只在小米 17 系列验证过，其它品牌没测，不保证可用。",
             fontSize = 12.sp,
             lineHeight = 19.sp,
             color = muted
         )
         Spacer(Modifier.height(16.dp))
         LinkDiagram(dark)
-        Spacer(Modifier.height(16.dp))
-        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-            Text("版本", fontSize = 11.sp, color = muted)
-            Spacer(Modifier.weight(1f))
-            Text(versionName, fontSize = 12.sp, color = ink)
-        }
     }
 }
 

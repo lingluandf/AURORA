@@ -143,6 +143,43 @@ async function main() {
   check('feed public without token', feed.status === 200 && feed.json.items.length === 1 && feed.json.items[0].mine === false, JSON.stringify(feed.json).slice(0, 240));
   check('feed keeps preset metadata', feed.json.items[0].preset === 'punch' && feed.json.items[0].strength === 80, JSON.stringify(feed.json.items[0]));
 
+  // 输出类型：蓝牙曲线只出现在蓝牙那一栏，外放那一栏看不见它。
+  const btPost = await api('POST', '/presets', {
+    name: '蓝牙低频', curve: [120, 90, 30, -70, -110, -120], model: 'pandora', deviceLabel: '17 Pro',
+    preset: 'vocal', strength: 90, output: 'bt',
+  }, token);
+  check('same curve can be published to both sections',
+    btPost.status === 200 && btPost.json.id > 0 && btPost.json.id !== id, JSON.stringify(btPost.json));
+
+  const invalidOutput = await api('POST', '/presets', {
+    name: '错误分区', curve: [120, 90, 30, -70, -110, -120], model: 'pandora', deviceLabel: '17 Pro',
+    output: 'bluetooth',
+  }, token);
+  check('invalid output is rejected', invalidOutput.status === 400 && invalidOutput.json.error === 'invalidOutput');
+
+  const btFeed = await api('GET', '/presets?output=bt');
+  check('bt section holds only the bt curve',
+    btFeed.status === 200 && btFeed.json.items.length === 1
+      && btFeed.json.items[0].id === btPost.json.id && btFeed.json.items[0].output === 'bt',
+    JSON.stringify(btFeed.json).slice(0, 240));
+
+  const speakerFeed = await api('GET', '/presets?output=speaker');
+  check('speaker section excludes the bt curve',
+    speakerFeed.status === 200 && speakerFeed.json.items.length === 1
+      && speakerFeed.json.items[0].output === 'speaker' && speakerFeed.json.items[0].id === id,
+    JSON.stringify(speakerFeed.json).slice(0, 240));
+
+  const legacyFeed = await api('GET', '/presets');
+  check('unpartitioned client sees only speaker curves',
+    legacyFeed.status === 200 && legacyFeed.json.items.length === 1 && legacyFeed.json.items[0].id === id);
+
+  const dropBt = await api('DELETE', '/presets/' + btPost.json.id, undefined, token);
+  check('bt curve can be deleted', dropBt.status === 200, String(dropBt.status));
+
+  const emptyBt = await api('GET', '/presets?output=bt');
+  check('empty section still confirms partition support',
+    emptyBt.status === 200 && emptyBt.json.outputPartition === true && emptyBt.json.items.length === 0);
+
   const like = await api('POST', '/presets/' + id + '/like', undefined, token);
   check('like', like.status === 200, JSON.stringify(like.json));
 

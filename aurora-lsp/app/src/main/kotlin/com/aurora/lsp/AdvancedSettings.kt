@@ -21,10 +21,11 @@ import java.util.Locale
 import kotlin.math.abs
 
 /**
- * The two engine controls that are not part of the curve: stereo width and perceived loudness.
+ * The two controls that are not part of the curve: stereo width and a hardware volume offset.
  *
- * <p>Perceived loudness carries one line of explanation because it is the one control here whose
- * trade-off is not obvious from its name: the enhancer adds loudness by compressing dynamics.
+ * <p>The hardware volume is applied by the app to the amplifier's Digital PCM Volume, not by the
+ * engine, and it is a static gain: it raises level without compressing dynamics. The old
+ * LoudnessEnhancer control was removed because it compressed the whole spectrum.
  */
 @Composable
 internal fun AdvancedSettingsPanel(
@@ -32,7 +33,7 @@ internal fun AdvancedSettingsPanel(
     scope: CoroutineScope
 ) {
     val spread = rememberDraft(state.spread)
-    val loudness = rememberDraft(state.loudnessDb)
+    val hwGain = rememberDraft(state.hwGain.toFloat())
 
     Column(Modifier.fillMaxWidth()) {
         SliderRow(
@@ -46,14 +47,14 @@ internal fun AdvancedSettingsPanel(
         )
         RowDivider()
         SliderRow(
-            title = "感知响度",
-            summary = "增强听感响度，会压缩动态",
-            value = loudness.value,
-            valueRange = 0f..10f,
-            steps = 9,
-            label = dbLabel(loudness.value),
-            onChange = { loudness.value = it },
-            onCommit = { scope.launch { state.updateAdvanced(loudnessDb = loudness.value) } }
+            title = "硬件音量",
+            summary = "直接提高功放数字增益；不压缩动态，过大可能削顶",
+            value = hwGain.value,
+            valueRange = 0f..AuroraState.HW_GAIN_MAX.toFloat(),
+            steps = AuroraState.HW_GAIN_MAX - 1,
+            label = if (hwGain.value < 0.5f) "关" else hwGain.value.toInt().toString() + " 步",
+            onChange = { hwGain.value = it },
+            onCommit = { scope.launch { state.updateAdvanced(hwGain = hwGain.value.toInt()) } }
         )
     }
 }

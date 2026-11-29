@@ -36,11 +36,16 @@ public final class AuroraEngine {
     public static final String K_SELFTEST = "aurora_selftest";
     public static final String K_USER_PRESETS = "aurora_user_presets";
     public static final String K_APP_MAP = "aurora_app_map";
-    /** Advanced settings: spread (stereo widening) and perceived loudness. */
+    /** Advanced settings: spread (stereo widening). */
     public static final String K_SPREAD = "aurora_spread";
-    public static final String K_LOUDNESS = "aurora_loudness";
     /** Per-device adaptation written by the app after fetching the matching device pack. */
     public static final String K_PACK = "aurora_device_pack";
+    /** Hardware digital-gain steps applied by the app to the amplifier's Digital PCM Volume. */
+    public static final String K_HW_GAIN = "aurora_hw_gain";
+    /** Firmware's stock Digital PCM Volume, captured on first use so off restores it exactly. */
+    public static final String K_HW_GAIN_BASE = "aurora_hw_gain_base";
+    /** Preset (built-in key or user preset id) applied only while the route is Bluetooth. */
+    public static final String K_BT_PRESET = "aurora_bt_preset";
 
     public static final String R_STATE = "aurora_backend_state";
     public static final String R_MESSAGE = "aurora_backend_message";
@@ -66,6 +71,14 @@ public final class AuroraEngine {
      * share of that tilt, not the full phon difference (which would be tens of decibels).
      */
     private static final float[] LOUDNESS_CAP_DB = {8f, 4.4f, 1.6f, 0.5f, 0.8f, 2.2f};
+    /**
+     * Equal-loudness caps used only when the route is confirmed to be the built-in speaker.
+     *
+     * <p>The wider set above is the generic share of the ISO 226 tilt; a phone speaker cannot move
+     * the bottom octave without the firmware's own protection stepping in, so the bass lift on that
+     * route is deliberately smaller and the upper bands take a matching trim.
+     */
+    private static final float[] SPEAKER_LOUDNESS_CAP_DB = {3f, 2f, 0.75f, 0.25f, 0.5f, 1f};
     private static final int LOUDNESS_FROM_VOLUME = 80;
 
     /** Multiband compressor layout: covers the six bands with one compressor each. */
@@ -112,6 +125,8 @@ public final class AuroraEngine {
     private final Map<Integer, String> uidPackages = new HashMap<>();
     /** Last unknown preset key already written to the log, so a bad value is reported once. */
     private String lastUnknownPreset;
+    /** The limiter warning is written to the log once per process, not once per tick. */
+    private boolean limiterWarned;
     private Method getActiveConfigs;
     private Method getSessionId;
     private Method getPlayerState;
@@ -135,6 +150,13 @@ public final class AuroraEngine {
     private float[] packMaxBoost;
     private AudioEq.LimiterConfig packLimiter;
     private String packName;
+    private float[] packLoudnessCapSpeaker;
+    private float[] packLoudnessCapGeneric;
+    private int packLoudnessFromVolume = LOUDNESS_FROM_VOLUME;
+    private float packMbcLowMidRatio = 1f;
+    private float packMbcLowMidThresholdDb = -12f;
+    private float packPeakCeilingDb = 6f;
+    private float packSpatialHeadroomDb = SPATIAL_HEADROOM_DB;
 
     private final AudioManager.AudioPlaybackCallback playbackCallback =
             new AudioManager.AudioPlaybackCallback() {
@@ -210,7 +232,7 @@ public final class AuroraEngine {
 
         long now = android.os.SystemClock.elapsedRealtime();
         int volume = musicVolumePercent();
-        AudioEq.MbcPlan mbcPlan = buildMbcPlan(volume);
+        AudioEq.MbcPlan mbcPlan = buildMbcPlan(config, volume);
 
         int skipped = 0;
         for (Map.Entry<Integer, SessionInfo> entry : sessions.entrySet()) {
@@ -226,7 +248,6 @@ public final class AuroraEngine {
             String desired = desiredSignature(gains, config, table);
             lastGains = gains;
             // The selftest is a pure -12 dB reference: it must not carry makeup gain.
-            int stageMakeup = testing ? 0 : config.loudnessMb;
             AudioEq.LimiterConfig limiter = limiterFor(config, info.spatialized);
 
             AudioEq eq = effects.get(session);
@@ -254,11 +275,11 @@ public final class AuroraEngine {
                 if (info.spatialized) spatialApplied++;
                 continue;
             }
-            if (!eq.apply(gains, spread, stageMakeup, true, table)) {
+            if (!eq.apply(gains, spread, true, table)) {
                 // The primary table was rejected: a device whose DSP does not accept the 80 Hz
                 // or 10 kHz endpoints still gets a curve, on the table that predates them.
                 if (!fallbackEngaged && !sameTable(table, FALLBACK_HZ)
-                        && eq.apply(gains, spread, stageMakeup, true, FALLBACK_HZ)) {
+                        && eq.apply(gains, spread, true, FALLBACK_HZ)) {
                     fallbackEngaged = true;
                     fellBackThisTick = true;
                     eq.markApplied(desiredSignature(gains, config, FALLBACK_HZ));
@@ -275,6 +296,16 @@ public final class AuroraEngine {
         }
 
         releaseStale(now);
+        // The limiter going missing is silent by design (the EQ still works), and that silence is
+        // exactly how the 1.3.1 brickwall ran unnoticed. Say it once, in the log feedback carries.
+        if (!limiterWarned && AudioEq.limiterProblem() != null) {
+            limiterWarned = true;
+            try {
+                record(context.getContentResolver(), "warn",
+                        "限幅器未启用：" + AudioEq.limiterProblem());
+            } catch (Throwable ignored) {
+            }
+        }
         if (applied == 0 && !failure.isEmpty()) {
             report("error", "写入失败：" + failure, lastGains, 0, tableFor(config), adaptString(config));
             return;
@@ -285,7 +316,7 @@ public final class AuroraEngine {
         if (fellBackThisTick) message += " 本机频点被拒，已回退 250 Hz–6.3 kHz 兼容频点。";
         if (config.packName != null) message += " 设备适配：" + config.packName + "。";
         if (spatialApplied > 0) {
-            message += " 沉浸声路径：限幅器已加严 " + Math.round(SPATIAL_HEADROOM_DB) + " dB 防空间渲染削顶。";
+            message += " 沉浸声路径：限幅器已加严 " + Math.round(config.spatialHeadroomDb) + " dB 防空间渲染削顶。";
         }
         if (!failure.isEmpty()) message += " 部分会话失败：" + failure;
         if (skipped > 0) message += " 会话数已达上限，跳过 " + skipped + " 个。";
@@ -303,7 +334,7 @@ public final class AuroraEngine {
         AudioEq.LimiterConfig base = config.limiter;
         if (base == null) return null;
         if (!spatialized) return base;
-        float threshold = Math.max(-24f, base.thresholdDb - SPATIAL_HEADROOM_DB);
+        float threshold = Math.max(-24f, base.thresholdDb - config.spatialHeadroomDb);
         return new AudioEq.LimiterConfig(threshold, base.ratio, base.attackMs, base.releaseMs);
     }
 
@@ -319,6 +350,15 @@ public final class AuroraEngine {
      * <p>Package-private so the shape has a test on a plain JVM.
      */
     static AudioEq.MbcPlan buildMbcPlan(int volumePercent) {
+        return buildMbcPlan(new Config(), volumePercent);
+    }
+
+    /**
+     * Pack-aware variant: a device pack may give band 1 (the low-mid range) a mild dynamic trim
+     * so bass-heavy content stops stacking up as mud. Ratio 1 keeps the band fully transparent,
+     * which is the default for every device that does not ask for it.
+     */
+    static AudioEq.MbcPlan buildMbcPlan(Config config, int volumePercent) {
         AudioEq.MbcPlan plan = new AudioEq.MbcPlan();
         float tight = Math.max(0f, Math.min(1f, (volumePercent - 40f) / 60f));
         for (int i = 0; i < AudioEq.MbcPlan.BANDS; i++) {
@@ -328,6 +368,9 @@ public final class AuroraEngine {
             if (i == 0) {
                 plan.ratio[i] = 1.8f + 1.2f * tight;
                 plan.thresholdDb[i] = -22f - 4f * tight;
+            } else if (i == 1 && config.mbcLowMidRatio > 1f) {
+                plan.ratio[i] = config.mbcLowMidRatio;
+                plan.thresholdDb[i] = config.mbcLowMidThresholdDb;
             } else {
                 plan.ratio[i] = 1f;          // transparent: no glue compression
                 plan.thresholdDb[i] = -24f;
@@ -352,7 +395,7 @@ public final class AuroraEngine {
     }
 
     private static String desiredSignature(float[] gains, Config config, float[] table) {
-        return signature(gains) + "s" + config.spread + "l" + config.loudnessMb
+        return signature(gains) + "s" + config.spread
                 + "t" + tableTag(table);
     }
 
@@ -500,9 +543,17 @@ public final class AuroraEngine {
             token = Settings.Global.getInt(context.getContentResolver(), K_SELFTEST, 0);
         } catch (Throwable ignored) {
         }
-        if (token != lastSelftestToken) {
+        // Zero means "nothing requested". Without that check a token left in settings by an earlier
+        // boot was replayed here: the engine remembered nothing across a restart, so the first
+        // playback after every reboot got six seconds of -12 dB it never asked for.
+        if (token != 0 && token != lastSelftestToken) {
             lastSelftestToken = token;
             selftestUntil = android.os.SystemClock.elapsedRealtime() + 6000L;
+            // Consume it: the request is one run, not a mode.
+            try {
+                Settings.Global.putInt(context.getContentResolver(), K_SELFTEST, 0);
+            } catch (Throwable ignored) {
+            }
         }
         return android.os.SystemClock.elapsedRealtime() < selftestUntil;
     }
@@ -541,12 +592,21 @@ public final class AuroraEngine {
             out[i] = scaled[i] * fit;
         }
 
-        applyVolumeCompensation(out, volumePercent);
+        // Confirmed external speaker gets the gentler cap set; every other route, including an unknown
+        // one, keeps the wider set it has always used.
+        boolean builtInSpeaker = info != null
+                && info.deviceType == android.media.AudioDeviceInfo.TYPE_BUILTIN_SPEAKER;
+        float[] speakerCaps = config.loudnessCapSpeaker != null
+                ? config.loudnessCapSpeaker : SPEAKER_LOUDNESS_CAP_DB;
+        float[] genericCaps = config.loudnessCapGeneric != null
+                ? config.loudnessCapGeneric : LOUDNESS_CAP_DB;
+        applyVolumeCompensation(out, volumePercent,
+                builtInSpeaker ? speakerCaps : genericCaps, config.loudnessFromVolume);
         applyRouteTrim(out, info);
         float loudest = -AudioEq.MAX_DB;
         for (int i = 0; i < AudioEq.BANDS; i++) loudest = Math.max(loudest, out[i]);
-        if (loudest > 6f) {
-            float shift = loudest - 6f;
+        if (loudest > config.peakCeilingDb) {
+            float shift = loudest - config.peakCeilingDb;
             for (int i = 0; i < AudioEq.BANDS; i++) out[i] -= shift;
         }
 
@@ -559,6 +619,8 @@ public final class AuroraEngine {
     }
 
     private static float[] resolveCurve(Config config, SessionInfo info) {
+        // A curve chosen for Bluetooth wins on Bluetooth routes; an empty choice means "follow".
+        // The app-level override is checked first so a per-app assignment still beats it.
         String assigned = info == null || info.packageName == null
                 ? null
                 : config.appMap.get(info.packageName);
@@ -567,8 +629,22 @@ public final class AuroraEngine {
             if (saved != null) return saved;
             if (Presets.hasKey(assigned)) return Presets.curve(Presets.indexOf(assigned));
         }
+        if (info != null && isBluetooth(info.deviceType) && config.btPreset != null
+                && !config.btPreset.isEmpty()) {
+            float[] bt = config.userPresets.get(config.btPreset);
+            if (bt != null) return bt;
+            if (Presets.hasKey(config.btPreset)) return Presets.curve(Presets.indexOf(config.btPreset));
+        }
         if (config.userCurve != null) return config.userCurve;
         return Presets.curve(Presets.indexOf(config.preset));
+    }
+
+    /** Routes that leave the device over Bluetooth: A2DP, SCO and the LE profiles. */
+    static boolean isBluetooth(int deviceType) {
+        return deviceType == android.media.AudioDeviceInfo.TYPE_BLUETOOTH_A2DP
+                || deviceType == android.media.AudioDeviceInfo.TYPE_BLUETOOTH_SCO
+                || deviceType == android.media.AudioDeviceInfo.TYPE_BLE_HEADSET
+                || deviceType == android.media.AudioDeviceInfo.TYPE_BLE_SPEAKER;
     }
 
     /**
@@ -578,13 +654,14 @@ public final class AuroraEngine {
      * level drops. The caps are the phone-speaker share of that tilt: the full phon difference
      * runs to tens of decibels and the preamp stage would eat most of it anyway.
      */
-    private static void applyVolumeCompensation(float[] gains, int volumePercent) {
-        if (volumePercent >= LOUDNESS_FROM_VOLUME) return;
-        float depth = (LOUDNESS_FROM_VOLUME - volumePercent) / (float) LOUDNESS_FROM_VOLUME;
+    private static void applyVolumeCompensation(float[] gains, int volumePercent, float[] caps,
+                                                int fromVolume) {
+        if (volumePercent >= fromVolume) return;
+        float depth = (fromVolume - volumePercent) / (float) fromVolume;
         // The contour steepens near the bottom of the range, so the response is slightly convex.
         float amount = (float) Math.pow(depth, 1.15);
-        for (int i = 0; i < gains.length && i < LOUDNESS_CAP_DB.length; i++) {
-            gains[i] += LOUDNESS_CAP_DB[i] * amount;
+        for (int i = 0; i < gains.length && i < caps.length; i++) {
+            gains[i] += caps[i] * amount;
         }
     }
 
@@ -597,10 +674,11 @@ public final class AuroraEngine {
                 gains[0] -= 3f;
                 gains[1] -= 1f;
                 break;
-            case android.media.AudioDeviceInfo.TYPE_BLUETOOTH_A2DP:
-                gains[0] -= 2f;
-                break;
         }
+        // Every Bluetooth route takes the same bass correction, not just A2DP. isBluetooth() has
+        // covered LE Audio since it was written; this switch did not, so the same curve ran 2 dB
+        // hotter in the bass on a BLE headset than on the A2DP one the trim was tuned on.
+        if (isBluetooth(type)) gains[0] -= 2f;
     }
 
     private static String signature(float[] gains) {
@@ -615,7 +693,7 @@ public final class AuroraEngine {
                         float[] table, String adapt) {
         String bands = gains == null ? "" : join(gains);
         String sessions = join(effects.keySet());
-        String bandHz = table == null ? "" : join(table);
+        String bandHz = table == null ? "" : joinHz(table);
         String signature = state + '|' + message + '|' + bands + '|' + applied + '|' + sessions;
         if (signature.equals(lastSignature)) return;
         lastSignature = signature;
@@ -660,6 +738,20 @@ public final class AuroraEngine {
         return builder.toString();
     }
 
+    /**
+     * Band table in whole hertz. It must not go through {@link #join(float[])}: that one multiplies
+     * by ten for the decibel report, and the app read the result back as hertz, so every frequency
+     * label on screen was ten times too big.
+     */
+    private static String joinHz(float[] table) {
+        StringBuilder builder = new StringBuilder();
+        for (int i = 0; i < table.length; i++) {
+            if (i > 0) builder.append(',');
+            builder.append(Math.round(table[i]));
+        }
+        return builder.toString();
+    }
+
     private static String join(Set<Integer> values) {
         StringBuilder builder = new StringBuilder();
         for (Integer value : values) {
@@ -669,19 +761,30 @@ public final class AuroraEngine {
         return builder.toString();
     }
 
+    /** Old preset keys keep working in saved per-app assignments, not just in the main preset. */
+    private static Map<String, String> migrateKeys(Map<String, String> map) {
+        if (map.isEmpty()) return map;
+        Map<String, String> out = new HashMap<>(map.size());
+        for (Map.Entry<String, String> entry : map.entrySet()) {
+            out.put(entry.getKey(), Presets.migrate(entry.getValue()));
+        }
+        return out;
+    }
+
     private Config read() {
         Config config = new Config();
         try {
             ContentResolver resolver = context.getContentResolver();
             config.enabled = Settings.Global.getInt(resolver, K_ENABLED, 0) == 1;
             config.panic = Settings.Global.getInt(resolver, K_PANIC, 0) == 1;
-            config.preset = Settings.Global.getString(resolver, K_PRESET);
+            config.preset = Presets.migrate(Settings.Global.getString(resolver, K_PRESET));
             config.strength = clamp(Settings.Global.getInt(resolver, K_STRENGTH, 100), 0, 100);
             config.userCurve = parseCurve(Settings.Global.getString(resolver, K_GEQ));
+            config.btPreset = Settings.Global.getString(resolver, K_BT_PRESET);
+            if (config.btPreset == null || "null".equals(config.btPreset)) config.btPreset = "";
             config.userPresets = parseUserPresets(Settings.Global.getString(resolver, K_USER_PRESETS));
-            config.appMap = parseAppMap(Settings.Global.getString(resolver, K_APP_MAP));
+            config.appMap = migrateKeys(parseAppMap(Settings.Global.getString(resolver, K_APP_MAP)));
             config.spread = clamp(Settings.Global.getInt(resolver, K_SPREAD, 0), 0, 80) / 10f;
-            config.loudnessMb = clamp(Settings.Global.getInt(resolver, K_LOUDNESS, 0), 0, 1000);
             parsePack(config, Settings.Global.getString(resolver, K_PACK));
             // An unknown key still resolves to the flat curve - that is the safe value - but it
             // used to do so silently, which looks exactly like "the module does nothing". Say it
@@ -736,9 +839,19 @@ public final class AuroraEngine {
                 if (id == null || id.isEmpty() || curve == null) continue;
                 if (curve.length() != AudioEq.BANDS) continue;
                 float[] values = new float[AudioEq.BANDS];
+                boolean usable = true;
                 for (int b = 0; b < AudioEq.BANDS; b++) {
-                    values[b] = (float) (curve.optDouble(b, 0) / 10.0);
+                    double stored = curve.optDouble(b, 0);
+                    // JSON admits 1e400, which org.json parses as Infinity. A non-finite gain
+                    // survives every clamp (NaN compares false both ways) and reaches the biquad
+                    // coefficients, where it mutes or blows up the track. Drop the whole preset.
+                    if (!Double.isFinite(stored) || Math.abs(stored) > AudioEq.MAX_DB * 10.0) {
+                        usable = false;
+                        break;
+                    }
+                    values[b] = (float) (stored / 10.0);
                 }
+                if (!usable) continue;
                 out.put(id, values);
             }
         } catch (Throwable error) {
@@ -783,12 +896,26 @@ public final class AuroraEngine {
             config.maxBoost = packMaxBoost;
             config.limiter = packLimiter != null ? packLimiter : DEFAULT_LIMITER;
             config.packName = packName;
+            config.loudnessCapSpeaker = packLoudnessCapSpeaker;
+            config.loudnessCapGeneric = packLoudnessCapGeneric;
+            config.loudnessFromVolume = packLoudnessFromVolume;
+            config.mbcLowMidRatio = packMbcLowMidRatio;
+            config.mbcLowMidThresholdDb = packMbcLowMidThresholdDb;
+            config.peakCeilingDb = packPeakCeilingDb;
+            config.spatialHeadroomDb = packSpatialHeadroomDb;
             return;
         }
         String name = null;
         float[] bandHz = null;
         float[] maxBoost = null;
         AudioEq.LimiterConfig limiter = null;
+        float[] capSpeaker = null;
+        float[] capGeneric = null;
+        int fromVolume = LOUDNESS_FROM_VOLUME;
+        float lowMidRatio = 1f;
+        float lowMidThreshold = -12f;
+        float peakCeiling = 6f;
+        float spatialHeadroom = SPATIAL_HEADROOM_DB;
         try {
             JSONObject object = new JSONObject(raw);
             name = object.optString("name");
@@ -819,18 +946,34 @@ public final class AuroraEngine {
                 }
                 if (ok) maxBoost = values;
             }
-            double threshold = object.optDouble("thresholdDb", Double.NaN);
-            double ratio = object.optDouble("ratio", Double.NaN);
-            double attack = object.optDouble("attackMs", Double.NaN);
-            double release = object.optDouble("releaseMs", Double.NaN);
-            if (!Double.isNaN(threshold) && !Double.isNaN(ratio) && !Double.isNaN(attack)
-                    && !Double.isNaN(release)
-                    && threshold >= -24f && threshold <= 0f
-                    && ratio >= 1f && ratio <= 20f
-                    && attack >= 1f && attack <= 100f
-                    && release >= 20f && release <= 500f) {
-                limiter = new AudioEq.LimiterConfig(
-                        (float) threshold, (float) ratio, (float) attack, (float) release);
+            // Each limiter field falls back on its own. Requiring all four to be present
+            // dropped every pack that wanted to change just one of them - which is exactly what
+            // the 17 Ultra and 17 Pro Max packs do with releaseMs, so the change never ran.
+            limiter = limiterFrom(
+                    object.optDouble("thresholdDb", Double.NaN),
+                    object.optDouble("ratio", Double.NaN),
+                    object.optDouble("attackMs", Double.NaN),
+                    object.optDouble("releaseMs", Double.NaN),
+                    DEFAULT_LIMITER);
+            capSpeaker = capArray(object.optJSONArray("loudnessCapSpeaker"));
+            capGeneric = capArray(object.optJSONArray("loudnessCapGeneric"));
+            int from = object.optInt("loudnessFromVolume", fromVolume);
+            if (from >= 50 && from <= 100) fromVolume = from;
+            double lowMidR = object.optDouble("mbcLowMidRatio", Double.NaN);
+            if (!Double.isNaN(lowMidR) && lowMidR >= 1.0 && lowMidR <= 2.0) {
+                lowMidRatio = (float) lowMidR;
+            }
+            double lowMidT = object.optDouble("mbcLowMidThresholdDb", Double.NaN);
+            if (!Double.isNaN(lowMidT) && lowMidT >= -30.0 && lowMidT <= 0.0) {
+                lowMidThreshold = (float) lowMidT;
+            }
+            double ceiling = object.optDouble("peakCeilingDb", Double.NaN);
+            if (!Double.isNaN(ceiling) && ceiling >= 2.0 && ceiling <= 9.0) {
+                peakCeiling = (float) ceiling;
+            }
+            double headroom = object.optDouble("spatialHeadroomDb", Double.NaN);
+            if (!Double.isNaN(headroom) && headroom >= 0.0 && headroom <= 8.0) {
+                spatialHeadroom = (float) headroom;
             }
         } catch (Throwable error) {
             Log.w(TAG, "device pack unreadable: " + AudioEq.describe(error));
@@ -839,14 +982,67 @@ public final class AuroraEngine {
         }
         lastPackRaw = raw;
         lastPackBad = "";
+        // A new pack landing is a fresh start: the compatibility table was picked because the old
+        // pack's frequencies were rejected, which says nothing about this one.
+        fallbackEngaged = false;
         packBandHz = bandHz;
         packMaxBoost = maxBoost;
         packLimiter = limiter;
         packName = name == null || name.isEmpty() ? null : name;
+        packLoudnessCapSpeaker = capSpeaker;
+        packLoudnessCapGeneric = capGeneric;
+        packLoudnessFromVolume = fromVolume;
+        packMbcLowMidRatio = lowMidRatio;
+        packMbcLowMidThresholdDb = lowMidThreshold;
+        packPeakCeilingDb = peakCeiling;
+        packSpatialHeadroomDb = spatialHeadroom;
         config.bandHz = packBandHz;
         config.maxBoost = packMaxBoost;
         config.limiter = packLimiter != null ? packLimiter : DEFAULT_LIMITER;
         config.packName = packName;
+        config.loudnessCapSpeaker = packLoudnessCapSpeaker;
+        config.loudnessCapGeneric = packLoudnessCapGeneric;
+        config.loudnessFromVolume = packLoudnessFromVolume;
+        config.mbcLowMidRatio = packMbcLowMidRatio;
+        config.mbcLowMidThresholdDb = packMbcLowMidThresholdDb;
+        config.peakCeilingDb = packPeakCeilingDb;
+        config.spatialHeadroomDb = packSpatialHeadroomDb;
+    }
+
+    /**
+     * One pack's limiter shape, with each missing or out-of-range field taken from {@code base}.
+     *
+     * <p>The fields are independent on purpose. A pack that only wants a slower release must not
+     * be thrown away for leaving the other three out - that is what the shipped 17 Ultra and
+     * 17 Pro Max packs do, and the all-or-nothing check silently ignored them.
+     *
+     * <p>Package-private so the rule has a test that runs without a device.
+     */
+    static AudioEq.LimiterConfig limiterFrom(double threshold, double ratio, double attack,
+                                             double release, AudioEq.LimiterConfig base) {
+        AudioEq.LimiterConfig fallback = base == null ? DEFAULT_LIMITER : base;
+        return new AudioEq.LimiterConfig(
+                pick(threshold, fallback.thresholdDb, -24f, 0f),
+                pick(ratio, fallback.ratio, 1f, 20f),
+                pick(attack, fallback.attackMs, 1f, 100f),
+                pick(release, fallback.releaseMs, 20f, 500f));
+    }
+
+    /** The pack's value when it is present and in range, the fallback otherwise. */
+    static float pick(double value, float fallback, float low, float high) {
+        return Double.isFinite(value) && value >= low && value <= high
+                ? (float) value : fallback;
+    }
+
+    /** Six per-band caps from a pack (dB, 0–8); null when absent or out of range. */
+    private static float[] capArray(JSONArray array) {
+        if (array == null || array.length() != AudioEq.BANDS) return null;
+        float[] values = new float[AudioEq.BANDS];
+        for (int i = 0; i < AudioEq.BANDS; i++) {
+            values[i] = (float) array.optDouble(i, 0);
+            if (values[i] < 0f || values[i] > 8f) return null;
+        }
+        return values;
     }
 
     static final class Config {
@@ -855,17 +1051,27 @@ public final class AuroraEngine {
         String preset;
         int strength = 100;
         float[] userCurve;
+        /** Preset applied on Bluetooth routes; empty means "follow the main curve". */
+        String btPreset = "";
         Map<String, float[]> userPresets = new HashMap<>();
         Map<String, String> appMap = new HashMap<>();
         /** Stereo widening, 0–8 dB, applied above 500 Hz. */
         float spread;
-        /** LoudnessEnhancer target gain in millibels, 0–1000 (0–10 dB). */
-        int loudnessMb;
         /** Device pack overrides; null means the compiled-in defaults. */
         float[] bandHz;
         float[] maxBoost;
         AudioEq.LimiterConfig limiter = DEFAULT_LIMITER;
         String packName;
+        /** Pack overrides for the equal-loudness contour (per band, dB) and its start volume. */
+        float[] loudnessCapSpeaker;
+        float[] loudnessCapGeneric;
+        int loudnessFromVolume = LOUDNESS_FROM_VOLUME;
+        /** Pack-driven low-mid dynamic control (MBC band 1); ratio 1 means off. */
+        float mbcLowMidRatio = 1f;
+        float mbcLowMidThresholdDb = -12f;
+        /** Pack-driven protection shaping: preamp ceiling and spatializer headroom. */
+        float peakCeilingDb = 6f;
+        float spatialHeadroomDb = SPATIAL_HEADROOM_DB;
     }
 
     static final class SessionInfo {

@@ -11,9 +11,8 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.OutlinedTextFieldDefaults
-import androidx.compose.material3.Text
+import top.yukonga.miuix.kmp.basic.Text
+import top.yukonga.miuix.kmp.basic.TextField
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -57,6 +56,7 @@ internal fun CommunityDetailPanel(
     var input by remember { mutableStateOf("") }
     var saving by remember { mutableStateOf(false) }
     var saveNote by remember { mutableStateOf<String?>(null) }
+    var savedBluetoothId by remember(item.id) { mutableStateOf<String?>(null) }
     var sending by remember { mutableStateOf(false) }
     var confirmingDelete by remember { mutableStateOf(false) }
 
@@ -98,7 +98,12 @@ internal fun CommunityDetailPanel(
                 }
             )
             PanelButton(
-                label = if (saving) "保存中…" else "保存到我的预设",
+                label = when {
+                    saving -> "保存中…"
+                    current.output == "bt" && savedBluetoothId != null -> "用于蓝牙"
+                    current.output == "bt" -> "保存并用于蓝牙"
+                    else -> "保存到我的预设"
+                },
                 dark = dark,
                 primary = true,
                 modifier = Modifier.weight(1f),
@@ -106,13 +111,35 @@ internal fun CommunityDetailPanel(
                 onClick = {
                     scope.launch {
                         saving = true
-                        state.savePreset(current.name, current.curve)
-                        // The publisher handed over a curve they tuned at their own strength. Apply
-                        // it at 100% so it sounds like the one they published, not the one this
-                        // install happened to have dialled in.
-                        state.setStrength(100)
+                        if (current.output == "bt") {
+                            // A Bluetooth curve belongs to the Bluetooth config. Saving it the way a
+                            // speaker curve is saved would write this curve into the speaker preset
+                            // and force the strength to 100 - a change nobody asked for, on a curve
+                            // they were only looking at.
+                            val id = savedBluetoothId ?: state.savePreset(current.name, current.curve)
+                            if (id == null) {
+                                saveNote = state.error ?: "保存失败。"
+                            } else {
+                                savedBluetoothId = id
+                                saveNote = if (state.updateBluetoothPreset(id)) {
+                                    "已保存，并设为蓝牙路由使用的曲线。"
+                                } else {
+                                    "预设已保存，蓝牙应用失败。" + state.error.orEmpty()
+                                }
+                            }
+                        } else {
+                            // Save only, and only the curve. savePreset does not switch what is
+                            // playing, so forcing the strength to 100 here changed the curve the
+                            // user was actually listening to - while the curve they asked for was
+                            // merely filed away.
+                            val id = state.savePreset(current.name, current.curve)
+                            saveNote = if (id == null) {
+                                state.error ?: "保存失败。"
+                            } else {
+                                "已保存到「我的预设」，可在均衡页换上。"
+                            }
+                        }
                         saving = false
-                        saveNote = "已保存，强度 100%"
                     }
                 }
             )
@@ -142,7 +169,7 @@ internal fun CommunityDetailPanel(
             if (bandHz != null) {
                 Spacer(Modifier.height(8.dp))
                 Text(
-                    "这条曲线来自 " + current.deviceLabel + " 的兼容频点表（250 Hz–6.3 kHz），在你的设备上会有细微差别。",
+                    "这条曲线来自 " + current.deviceLabel + " 的兼容频点表（250 Hz–6.3 kHz），在你的设备上会有差别。",
                     fontSize = 11.sp,
                     lineHeight = 17.sp,
                     color = muted
@@ -167,7 +194,7 @@ internal fun CommunityDetailPanel(
                     )
                 } else {
                     Text(
-                        "删除后别人也看不到了，它的评论和喜欢会一起删掉。",
+                        "删除后别人也看不到，评论和喜欢会一起删掉。",
                         fontSize = 12.sp,
                         lineHeight = 18.sp,
                         color = muted
@@ -209,15 +236,12 @@ internal fun CommunityDetailPanel(
             Text("评论 " + comments.size, fontSize = 15.sp, fontWeight = FontWeight.Medium, color = ink)
             Spacer(Modifier.height(8.dp))
             if (comments.isEmpty()) {
-                Text("还没有评论。说说这条曲线在你设备上听起来怎么样。", fontSize = 12.sp, lineHeight = 18.sp, color = muted)
+                Text("还没有评论。", fontSize = 12.sp, lineHeight = 18.sp, color = muted)
             } else {
                 comments.forEachIndexed { index, comment ->
                     if (index > 0) {
                         Spacer(Modifier.height(10.dp))
-                        androidx.compose.material3.HorizontalDivider(
-                            thickness = 0.75.dp,
-                            color = colors.dividerLine
-                        )
+                        RowDivider(startInset = 0.dp)
                         Spacer(Modifier.height(10.dp))
                     }
                     Row(verticalAlignment = Alignment.Top) {
@@ -257,25 +281,19 @@ internal fun CommunityDetailPanel(
         }
 
         PanelCard(dark) {
-            OutlinedTextField(
+            TextField(
                 value = input,
                 onValueChange = { if (it.length <= 140) input = it },
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .heightIn(min = 76.dp),
-                placeholder = {
-                    Text("说点什么（最多 140 字）", fontSize = 13.sp, color = muted)
-                },
-                textStyle = androidx.compose.ui.text.TextStyle(
+                modifier = Modifier.fillMaxWidth(),
+                minLines = 3,
+                maxLines = 5,
+                label = "说点什么（最多 140 字）",
+                useLabelAsPlaceholder = true,
+                cornerRadius = 12.dp,
+                textStyle = androidx.compose.ui.text.TextStyle(fontFamily = MiSans,
                     fontSize = 14.sp,
                     color = ink,
                     lineHeight = 20.sp
-                ),
-                shape = RoundedCornerShape(12.dp),
-                colors = OutlinedTextFieldDefaults.colors(
-                    focusedBorderColor = accent,
-                    unfocusedBorderColor = if (dark) Color(0xFF33383F) else Color(0xFFE2E6EC),
-                    cursorColor = accent
                 )
             )
             Spacer(Modifier.height(8.dp))
@@ -321,10 +339,13 @@ internal fun CommunityDetailPanel(
 
 /** " · 基于 柏林之声 · 强度 80%", or nothing when the publisher's app did not say. */
 private fun publishInfo(item: Community.Item): String {
+    // Posts published before the preset trim carry keys that no longer exist. They still have a
+    // closest survivor, so the line stays instead of vanishing from old posts.
+    val key = Presets.migrate(item.preset)
     val presetName = when {
         item.preset.isEmpty() -> return ""
         item.preset == "custom" -> "自定义曲线"
-        Presets.hasKey(item.preset) -> Presets.NAMES[Presets.indexOf(item.preset)]
+        Presets.hasKey(key) -> Presets.NAMES[Presets.indexOf(key)]
         else -> return ""
     }
     val strength = if (item.strength in 1..100) " · 强度 ${item.strength}%" else ""
@@ -336,7 +357,11 @@ private fun parseBandHz(raw: String): FloatArray? {
     if (raw.isBlank()) return null
     val parts = raw.split(',').mapNotNull { it.trim().toFloatOrNull() }
     if (parts.size != AudioEq.BANDS) return null
-    val table = FloatArray(AudioEq.BANDS) { parts[it] }
+    // Posts published before 1.6.0 carried the engine's decibel-style report, which is ten times
+    // the real frequency (800 Hz instead of 80). No speaker band sits above 20 kHz, so a table
+    // that does was written by that bug and is scaled back here rather than shown as nonsense.
+    val scale = if (parts.max() > 20_000f) 0.1f else 1f
+    val table = FloatArray(AudioEq.BANDS) { parts[it] * scale }
     val isDefault = table.indices.all { Math.abs(table[it] - AudioEq.BAND_HZ[it]) < 0.5f }
     return if (isDefault) null else table
 }

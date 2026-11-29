@@ -32,6 +32,8 @@ object Community {
         val preset: String,
         /** Strength the curve was published at, 100 when unknown. */
         val strength: Int,
+        /** "speaker" or "bt": which output the curve was tuned for. */
+        val output: String,
         val nickname: String,
         val avatar: String,
         val likes: Int,
@@ -54,7 +56,12 @@ object Community {
         val createdAt: Long
     )
 
-    data class Feed(val items: List<Item>, val nextCursor: Int?)
+    data class Feed(
+        val items: List<Item>,
+        val nextCursor: Int?,
+        val hasTypedOutput: Boolean,
+        val outputPartition: Boolean
+    )
 
     data class Profile(
         val nickname: String,
@@ -144,6 +151,7 @@ object Community {
             bandHz = json.optString("bandHz"),
             preset = json.optString("preset"),
             strength = json.optInt("strength", 100),
+            output = if (json.optString("output") == "bt") "bt" else "speaker",
             nickname = json.optString("nickname"),
             avatar = json.optString("avatar"),
             likes = json.optInt("likes"),
@@ -157,11 +165,16 @@ object Community {
 
     private fun parseFeed(json: JSONObject): Feed {
         val array = json.optJSONArray("items") ?: JSONArray()
+        var hasTypedOutput = false
         val items = (0 until array.length()).mapNotNull { index ->
-            array.optJSONObject(index)?.let(::parseItem)
+            val raw = array.optJSONObject(index) ?: return@mapNotNull null
+            val item = parseItem(raw) ?: return@mapNotNull null
+            val output = raw.optString("output")
+            hasTypedOutput = hasTypedOutput || output == OutputPartition.SPEAKER || output == OutputPartition.BT
+            item
         }
         val cursor = if (json.isNull("nextCursor")) null else json.optInt("nextCursor").takeIf { it > 0 }
-        return Feed(items, cursor)
+        return Feed(items, cursor, hasTypedOutput, json.optBoolean("outputPartition"))
     }
 
     // ---- 登录 ----
@@ -220,10 +233,15 @@ object Community {
 
     // ---- 内容 ----
 
-    suspend fun feed(token: String?, cursor: Int = 0): Result<Feed> = withContext(Dispatchers.IO) {
-        val suffix = if (cursor > 0) "?cursor=$cursor" else ""
-        call("/presets" + suffix, token = token).map(::parseFeed)
-    }
+    suspend fun feed(token: String?, cursor: Int = 0, output: String = ""): Result<Feed> =
+        withContext(Dispatchers.IO) {
+            val query = buildList {
+                if (cursor > 0) add("cursor=$cursor")
+                if (output == "bt" || output == "speaker") add("output=$output")
+            }
+            val suffix = if (query.isEmpty()) "" else "?" + query.joinToString("&")
+            call("/presets" + suffix, token = token).map(::parseFeed)
+        }
 
     suspend fun mine(token: String): Result<Feed> = withContext(Dispatchers.IO) {
         call("/presets?mine=1", token = token).map(::parseFeed)
@@ -270,7 +288,8 @@ object Community {
         deviceLabel: String,
         bandHz: String,
         preset: String,
-        strength: Int
+        strength: Int,
+        output: String = "speaker"
     ): Result<Int> = withContext(Dispatchers.IO) {
         val payload = JSONObject().apply {
             put("name", name)
@@ -280,6 +299,7 @@ object Community {
             put("bandHz", bandHz)
             put("preset", preset)
             put("strength", strength.coerceIn(0, 100))
+            put("output", if (output == "bt") "bt" else "speaker")
         }
         call("/presets", "POST", payload, token).map { json -> json.optInt("id") }
     }

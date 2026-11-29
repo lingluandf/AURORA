@@ -3,57 +3,72 @@ package com.aurora.lsp;
 /**
  * Listening curves in dB, one value per equalizer band.
  *
- * <p>Bands are 80 / 200 / 500 / 1.5k / 4k / 10k Hz. Two rules shaped every curve here, and both
- * came out of listening rather than theory:
+ * <p>Bands are 80 / 200 / 500 / 1.5k / 4k / 10k Hz, matching {@link AudioEq#BAND_HZ}. The table is
+ * a listening starting point to be checked on real hardware, not a target measured off one:
  *
  * <ol>
- *   <li><b>The muddy range stays down.</b> 150-600 Hz is where sound turns to mush on a phone
- *       speaker. Bass weight belongs at 80 Hz, not at 250-500: piling gain on the low midrange is
- *       what made earlier presets sound thick instead of deep.
- *   <li><b>Neighbours stay within 6 dB.</b> A curve that jumps 10 dB between adjacent bands sounds
- *       exaggerated on paper and broken in the ear - it is the "pulled too far" feeling.
+ *   <li><b>Bass weight is split, not stacked.</b> Asking 80 Hz for +8…+10 dB used to cross the
+ *       engine's +6 dB ceiling, which pulled the whole curve down and made every other band quieter.
+ *       These curves keep the loudest request low and give part of the weight to 200 Hz instead.
+ *   <li><b>The muddy range is cut, not lifted.</b> 150–600 Hz is where a phone speaker turns to
+ *       mush; each preset that wants punch takes −0.5 to −1.5 dB out of 500 Hz rather than adding
+ *       gain to the low midrange.
+ *   <li><b>Each preset owns a shape.</b> Punch, vocal and night are separated by where their tilt
+ *       sits, so switching between them is audible rather than academic.
  * </ol>
  *
- * <p>Every preset except {@code natural} moves at least one band by 5 dB, so switching is audible
- * rather than academic.
+ * <p>The table was trimmed from nine entries to the five that actually differ on a phone speaker:
+ * natural / burmester / cinema / bright overlapped harman, punch and vocal too closely to justify
+ * a choice. Keys, order and display names stay stable for the survivors; the removed keys are
+ * migrated to their closest survivor by {@link #migrate(String)}, so stored selections, per-app
+ * assignments and Bluetooth choices keep working.
  */
 public final class Presets {
 
     public static final String[] KEYS = {
-            "flat", "natural", "harman", "burmester", "punch",
-            "cinema", "vocal", "bright", "night"
+            "flat", "harman", "punch", "vocal", "pop", "neutral", "night"
     };
     public static final String[] NAMES = {
-            "原厂平直", "自然均衡", "哈曼卡顿", "柏林之声", "现场低频",
-            "影院包围", "人声清晰", "明亮解析", "夜间柔化"
+            "原厂平直", "哈曼卡顿", "现场低频", "人声清晰", "流行氛围", "中性监听", "夜间柔化"
     };
     public static final String[] NOTES = {
-            "全部归零，等同于不叠加任何曲线。",
-            "轻微抬一点厚度，几乎听不出修饰。",
-            "80 Hz 加重量，浑浊区让开，厚而不糊。",
-            "中高频打开，器乐一件件分得开。",
-            "低频顶满但浑浊区下压，鼓点砸下来不糊。",
-            "下盘厚、极高频收，声场往外推开。",
-            "主唱贴耳，背景整体后退。",
-            "齿音与镲片跳出来，细节透亮。",
-            "高频收敛，小音量也不刺耳。"
+            "六段预设增益归零。",
+            "低频饱满，人声保留清晰度。",
+            "鼓点更扎实，压低低中频的闷感。",
+            "人声更近，伴奏低频稍退。",
+            "两头抬、中间收的 V 型，主流流行口味。",
+            "少修饰、略提人声，偏监听/发烧友口味。",
+            "收一点高频，小音量时更柔和。"
     };
 
     /** dB per band, aligned with {@link AudioEq#BAND_HZ}. */
     private static final float[][] CURVES = {
-            // 80    200    500   1.5k   4k    10k
-            {0, 0, 0, 0, 0, 0},
-            {2, 0, 0, 0, 1, 1},
-            {8, 2, -1, 1, 3, 2},
-            {1, 0, -1, 3, 6, 6},
-            {10, 4, -2, 2, 4, 3},
-            {8, 3, -2, 0, 3, 2},
-            {-4, -2, 1, 6, 4, 1},
-            {-3, -1, 0, 3, 7, 8},
-            {5, 0, 0, -3, -4, -5}
+            // 80     200    500    1.5k   4k     10k
+            {0f, 0f, 0f, 0f, 0f, 0f},
+            {2.5f, 1.5f, -1f, 0.5f, 1.5f, 0.5f},
+            {3f, 3.5f, -1.5f, 0f, 0f, -1f},
+            {-2.5f, -1.5f, 0f, 3f, 1.5f, -1f},
+            {1.5f, 3.5f, -1.5f, 0.5f, 1.5f, 2.5f},
+            {0f, 1f, -0.5f, 1f, 0.5f, 0f},
+            {0.5f, 0f, 0f, -1f, -2.5f, -4f}
+    };
+
+    /** Removed keys and the surviving curve closest to the shape they used to carry. */
+    private static final String[][] LEGACY = {
+            {"natural", "flat"},
+            {"burmester", "harman"},
+            {"cinema", "punch"},
+            {"bright", "vocal"}
     };
 
     private Presets() {
+    }
+
+    /** Maps a key removed by the trim to its closest survivor; leaves everything else untouched. */
+    public static String migrate(String key) {
+        if (key == null) return null;
+        for (String[] pair : LEGACY) if (pair[0].equals(key)) return pair[1];
+        return key;
     }
 
     public static int indexOf(String key) {

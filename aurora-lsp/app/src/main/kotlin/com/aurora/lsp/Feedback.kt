@@ -1,6 +1,7 @@
 package com.aurora.lsp
 
 import android.content.Context
+import android.provider.Settings
 import android.content.SharedPreferences
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -36,6 +37,27 @@ object Feedback {
         data class NetworkError(val reason: String) : SendResult
     }
 
+
+    /** Snapshot of the current tuning, so a submitted profile can seed a device pack. */
+    private fun adaptationFields(context: Context): Map<String, String> {
+        fun read(key: String): String = try {
+            Settings.Global.getString(context.contentResolver, key).orEmpty().let {
+                if (it == "null") "" else it
+            }
+        } catch (t: Throwable) {
+            ""
+        }
+        return mapOf(
+            "adaptCurve" to read(AuroraEngine.K_GEQ).take(120),
+            "adaptPreset" to read(AuroraEngine.K_PRESET).take(40),
+            "adaptStrength" to read(AuroraEngine.K_STRENGTH).take(8),
+            "adaptSpread" to read(AuroraEngine.K_SPREAD).take(8),
+            "adaptHwGain" to read(AuroraEngine.K_HW_GAIN).take(8),
+            "adaptPack" to read(AuroraEngine.K_PACK).take(600),
+            "adaptApplied" to read(AuroraEngine.R_ADAPT).take(80)
+        )
+    }
+
     private const val PREF_NAME = "aurora_ui"
     private const val KEY_REPORTED = "reported_profile"
     private const val KEY_ANON = "anon_id"
@@ -69,6 +91,7 @@ object Feedback {
             put("versionName", versionName)
             put("anonId", anonId(prefs))
             if (withLogs) put("logs", AuroraLog.dump(context).take(100_000))
+            adaptationFields(context).forEach { (key, value) -> put(key, value) }
         }
 
         try {
@@ -126,6 +149,7 @@ object Feedback {
             put("backend", profile.backendState)
             put("backendMessage", profile.backendMessage)
             put("bandHz", profile.bandHz)
+            adaptationFields(context).forEach { (key, value) -> put(key, value) }
         }.toString()
 
         try {

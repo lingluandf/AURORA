@@ -11,6 +11,12 @@ package com.aurora.lsp
 object ModelNames {
 
     private val MAP = listOf(
+        // 18 系列（2026-09 发布）。产品码取自入网信息：18 标准版 M261DB、18 Pro M154FF、
+        // 18 Pro Max M610BB。18 的代号是 madrid，但公开资料对"madrid 属于 Pro 还是 Pro Max"
+        // 说法不一，而设备档案里 M154FF 自报 device=madrid，所以只按产品码认，不按代号认。
+        "M261DB" to "18",
+        "M154FF" to "18 Pro",
+        "M610BB" to "18 Pro Max",
         "25098PN5AC" to "17 Pro",
         "pandora" to "17 Pro",
         "2509FPN0BC" to "17 Pro Max",
