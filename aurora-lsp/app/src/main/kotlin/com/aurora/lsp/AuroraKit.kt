@@ -125,28 +125,6 @@ internal fun AuroraPage(
     val groupGap = if (compact) 16.dp else Space.group
     val statusBarHeight = WindowInsets.statusBars.asPaddingValues().calculateTopPadding()
     val listState = rememberLazyListState()
-    val reportScroll = LocalReportPageScroll.current
-    // Report, do not draw: the band itself lives outside the layer this page is drawn into.
-    // A step, not a ramp on the scroll distance. Fading the band in as the list scrolls mixes
-    // blurred and sharp text in a different ratio every frame, and that ratio change is what reads
-    // as text shimmering under the edge.
-    //
-    // Claim the flag on activation: all four pages stay composed, and snapshotFlow only emits on
-    // change, so a page scrolled before you left it would never re-report and the band would stay
-    // off on the page you came back to.
-    val active = LocalPageActive.current
-    // 0 = at the top, 1 = scrolled and still, 2 = scrolled and moving. The shell needs the third
-    // state to swap its blur for a wash while the content under it is in motion.
-    fun stateNow(): Float = when {
-        !listState.canScrollBackward -> 0f
-        listState.isScrollInProgress -> 2f
-        else -> 1f
-    }
-    LaunchedEffect(listState, reportScroll, active) {
-        if (!active) return@LaunchedEffect
-        reportScroll(stateNow())
-        snapshotFlow { stateNow() }.collect { reportScroll(it) }
-    }
     Box(Modifier.fillMaxSize()) {
     LazyColumn(
         state = listState,

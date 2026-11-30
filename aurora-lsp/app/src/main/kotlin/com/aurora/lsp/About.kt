@@ -20,6 +20,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
@@ -29,17 +30,20 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.setValue
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.remember
-import kotlinx.coroutines.delay
+import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.Path
@@ -47,6 +51,7 @@ import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.lerp as lerpColor
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
@@ -54,6 +59,12 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.util.lerp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.LifecycleOwner
+import kotlinx.coroutines.delay
+import kotlin.math.cos
+import kotlin.math.sin
 import top.yukonga.miuix.kmp.theme.MiuixTheme
 
 private const val BLOG_URL = "https://lingluandf.online"
@@ -83,14 +94,14 @@ internal fun AboutPanel(
     }
     PanelScaffold(
         dark = dark,
-        title = "关于 AURORA",
+        title = "AURORA",
         subtitle = "",
         onBack = onBack,
         topBack = true,
-        predictiveBack = ui.predictiveBack
+        predictiveBack = ui.predictiveBack,
+        hero = { AboutHero(versionName) },
+        ambient = { AmbientGlow() }
     ) {
-        AboutHero(versionName)
-
         AuroraGroup("软件更新") {
             AuroraRow(
                 title = if (checking) "正在检查更新" else "检查更新",
@@ -226,6 +237,106 @@ private fun AboutHero(versionName: String) {
     }
 }
 
+/**
+ * Soft light behind the About page.
+ *
+ * <p>Three fields of the current accent, mixed most of the way to the surface colour so they read
+ * as light rather than as colour, drifting on unrelated slow periods so the pattern takes minutes
+ * to repeat. Drawn only while this panel is composed and the app is in front; with animations
+ * switched off, or while backgrounded, it stays on its first frame.
+ *
+ * <p>Canvas gradients rather than a runtime shader: this runs on every device the module runs on,
+ * and a shader that fails to compile would leave the page looking broken instead of plain.
+ */
+@Composable
+private fun AmbientGlow() {
+    val surface = MiuixTheme.colorScheme.surface
+    val accent = Accent
+    val clock = remember { mutableFloatStateOf(0f) }
+    val animatorsEnabled = ValueAnimator.areAnimatorsEnabled()
+    val context = LocalContext.current
+    var inFront by remember {
+        mutableStateOf(
+            (context as? LifecycleOwner)?.lifecycle?.currentState
+                ?.isAtLeast(Lifecycle.State.RESUMED) ?: true
+        )
+    }
+    DisposableEffect(context) {
+        val lifecycle = (context as? LifecycleOwner)?.lifecycle
+        if (lifecycle == null) {
+            onDispose { }
+        } else {
+            val observer = LifecycleEventObserver { _, event ->
+                when (event) {
+                    Lifecycle.Event.ON_RESUME -> inFront = true
+                    Lifecycle.Event.ON_PAUSE -> inFront = false
+                    else -> Unit
+                }
+            }
+            lifecycle.addObserver(observer)
+            onDispose { lifecycle.removeObserver(observer) }
+        }
+    }
+    LaunchedEffect(animatorsEnabled, inFront) {
+        if (!animatorsEnabled || !inFront) return@LaunchedEffect
+        val origin = withFrameNanos { it }
+        while (true) {
+            withFrameNanos { now -> clock.floatValue = (now - origin) / 1_000_000_000f }
+        }
+    }
+
+    val tint = lerpColor(accent, surface, 0.62f)
+    val tintSoft = lerpColor(accent, surface, 0.78f)
+    Canvas(Modifier.fillMaxSize()) {
+        val t = clock.floatValue
+        val w = size.width
+        val h = size.height
+        if (w <= 0f || h <= 0f) return@Canvas
+        fun glow(cx: Float, cy: Float, radius: Float, color: Color, alpha: Float) {
+            drawCircle(
+                brush = Brush.radialGradient(
+                    0f to color.copy(alpha = alpha),
+                    0.55f to color.copy(alpha = alpha * 0.42f),
+                    1f to Color.Transparent,
+                    center = Offset(cx, cy),
+                    radius = radius
+                ),
+                radius = radius,
+                center = Offset(cx, cy)
+            )
+        }
+        glow(
+            cx = w * (0.34f + 0.07f * sin(t * 0.083f)),
+            cy = h * 0.10f + h * 0.03f * cos(t * 0.061f),
+            radius = w * 0.62f,
+            color = tint,
+            alpha = 0.20f
+        )
+        glow(
+            cx = w * (0.70f + 0.05f * cos(t * 0.052f)),
+            cy = h * 0.16f + h * 0.04f * sin(t * 0.074f),
+            radius = w * 0.52f,
+            color = tintSoft,
+            alpha = 0.16f
+        )
+        glow(
+            cx = w * (0.50f + 0.09f * sin(t * 0.041f + 2.1f)),
+            cy = h * 0.05f + h * 0.05f * cos(t * 0.055f),
+            radius = w * 0.72f,
+            color = tint,
+            alpha = 0.12f
+        )
+        // Ends the wash before the first card: body text keeps a plain surface behind it, which is
+        // what keeps the contrast measurable instead of "looks fine on my phone".
+        drawRect(
+            brush = Brush.verticalGradient(
+                0.18f to Color.Transparent,
+                0.52f to surface
+            )
+        )
+    }
+}
+
 @Composable
 private fun rememberAsset(name: String): ImageBitmap? {
     val context = LocalContext.current
@@ -328,7 +439,8 @@ private fun ProgramDetails(dark: Boolean) {
         )
         Spacer(Modifier.height(8.dp))
         Text(
-            "只在小米 17 系列验证过，其它品牌没测，不保证可用。",
+            "小米全系列可用。其它品牌装上 LSPosed 并把作用域勾到系统框架，也能用；" +
+                "能不能生效取决于本机音频链路，频点被拒时引擎会自动换到备用频点。",
             fontSize = 12.sp,
             lineHeight = 19.sp,
             color = muted

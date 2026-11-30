@@ -1,6 +1,6 @@
 # AURORA
 
-按播放会话挂载的多段均衡叠加。为小米 17 系列与澎湃 OS 4 而做。
+按播放会话挂载的多段均衡叠加。为小米全系列与澎湃 OS 而做。
 
 官网与下载：**https://aurora.lingluandf.online**
 
@@ -42,18 +42,25 @@ App 会话  ──▶  系统混音  ──▶  AURORA  ──▶  扬声器
 
 ## 兼容性
 
-**只在小米 17 Pro（`pandora` / `25098PN5AC`，澎湃 OS 4.0，Android 17）上验证过。其它品牌没有测试，不保证能用。**
+**小米全系列可用。** 其它品牌只要能装 LSPosed、把作用域勾到「系统框架」，同样可用。
 
-模块启动时会在 `system_server` 里探一遍这台机器的链路：能不能拿到 `AudioManager`、有没有播放会话接口、`DynamicsProcessing` 能不能构造、全局效果器有哪些、输出设备有哪些。全通过才继续；任何一步不通，就把机型与完整链路档案发回，并弹窗说明卡在哪一步。
+前提三条：Root（KernelSU 或 Magisk）、LSPosed、系统 Android 13 及以上（`minSdk 33`）。
 
-所以"用不了"不会被留成一个谜——它会变成一条带数据的记录。
+能不能出声取决于本机音频链路。模块启动时在 `system_server` 里探一遍：能不能拿到 `AudioManager`、有没有播放会话接口、`DynamicsProcessing` 能不能构造、全局效果器与输出设备有哪些。全通过才继续。失败分两种，不要混为一谈：
+
+- **没有匹配的设备包**：引擎照常运行，用默认六段曲线；频点被本机拒绝时自动回退到 250 Hz–6.3 kHz，App 里会写明用的是哪套频点。
+- **链路不可用**：例如拿不到播放会话、本机没有 `DynamicsProcessing`。此时引擎无法生效，App 会说明卡在哪一步（`stage` 编号）。
+
+两种都可以在「设置 → 关于 AURORA → 反馈问题」里带上链路档案提交，适配时按这份档案对照。适配结果通过服务器下发，不需要重新安装 APK。
+
+已知未验证：只有开发机（小米 17 Pro，`pandora`，澎湃 OS 4 / Android 17）做过完整实测。其它机型"能装"和"已逐台验证"是两件事。
 
 ## 工作原理
 
 - 通过 LSPosed 注入 `system_server`，Hook `com.android.server.audio.AudioService#systemReady()`。
 - 所有音频调用都在私有的 `aurora-engine` 线程上执行。**绝不在 `system_server` 主线程上碰音频 HAL**——那会让 watchdog 杀掉系统进程，表现为 SystemUI 连环重启、壁纸变黑。
-- 每 2 秒扫一次活跃会话（`AudioManager#getActivePlaybackConfigurations`），给每个会话建一个 `DynamicsProcessing` 实例并写入曲线。
-- 每个新会话**延迟一拍再挂效果器**：MiSound 会在音轨开始时重建效果链，第一拍建的效果器会被孤悬——链上还在、`Enabled=y`，但不出声。所以第一次看到会话只登记，下一拍才创建，全程只建一次。
+- 播放回调驱动：系统一报告活跃会话就挂载，回调按 60 ms 合并，另有 2 秒兜底扫描。
+- 每个会话只建一次 `DynamicsProcessing`，之后只更新参数，不随换歌重建；会话结束后回收。
 - 曲线按最大绝对值等比缩放到 ±12 dB，不做减均值归一化。减均值会把预设的倾斜形状抹平，九套预设听起来就都一样了。
 - 除了六段曲线，还有两个不进曲线的参数：**声场宽度**（左右声道在中高频错开，靠双耳声级差做宽）和**感知响度**（`LoudnessEnhancer`，抬听感不抬峰值）。两者默认关闭。
 

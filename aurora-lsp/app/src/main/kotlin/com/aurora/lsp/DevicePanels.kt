@@ -79,6 +79,12 @@ internal fun PanelScaffold(
     actions: (@Composable RowScope.() -> Unit)? = null,
     topBack: Boolean = false,
     predictiveBack: Boolean = true,
+    /** Keep the title block fixed and let the body scroll under it, with a blurred bar. */
+    fixedHeader: Boolean = false,
+    /** Large mark shown at the top of the scrolling body, handing over to [title] on scroll. */
+    hero: (@Composable () -> Unit)? = null,
+    /** Ambient background drawn behind the body, outside the bar's sampled layer. */
+    ambient: (@Composable () -> Unit)? = null,
     content: @Composable ColumnScope.() -> Unit
 ) {
     // Same predictive-back behaviour as the main pages: the sheet shrinks and rounds while the
@@ -122,9 +128,11 @@ internal fun PanelScaffold(
 
     // Entrance: rises a little and fades in, the same settle the dock pages use. Without this
     // the sheet appeared instantly, which read as a different kind of screen.
-    val enter = remember { Animatable(if (topBack) 1f else 0f) }
+    val enter = remember { Animatable(if (topBack || !ValueAnimator.areAnimatorsEnabled()) 1f else 0f) }
     LaunchedEffect(Unit) {
-        if (!topBack) enter.animateTo(1f, tween(260, easing = FastOutSlowInEasing))
+        if (!topBack && ValueAnimator.areAnimatorsEnabled()) {
+            enter.animateTo(1f, tween(260, easing = FastOutSlowInEasing))
+        }
     }
 
     Column(
@@ -149,6 +157,15 @@ internal fun PanelScaffold(
             PanelScrollEdge(
                 title = title,
                 onBack = onBack,
+                modifier = Modifier.weight(1f),
+                hero = hero,
+                ambient = ambient,
+                content = content
+            )
+        } else if (fixedHeader) {
+            FixedHeaderColumn(
+                title = title,
+                subtitle = subtitle,
                 modifier = Modifier.weight(1f),
                 content = content
             )
@@ -405,6 +422,7 @@ fun DevicePanel(
             "还没有检测记录，模块没在系统里运行过。"
         },
         onBack = onDismiss,
+        fixedHeader = true,
         actions = {
             PanelButton("关闭", dark, true, Modifier.weight(1f), onDismiss)
         }

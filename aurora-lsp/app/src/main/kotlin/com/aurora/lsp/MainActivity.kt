@@ -382,18 +382,6 @@ private fun AuroraApp() {
             LaunchedEffect(pagerState.currentPage) { tab = pagerState.currentPage }
 
             var backProgress by remember { mutableFloatStateOf(0f) }
-    // How far the visible page is scrolled, 0 at the top. Drives the status-bar band only.
-    var pageScroll by remember { mutableFloatStateOf(0f) }
-    val tabEdgeMoving by androidx.compose.animation.core.animateFloatAsState(
-        targetValue = if (pageScroll >= 1.5f) 1f else 0f,
-        animationSpec = androidx.compose.animation.core.tween(180),
-        label = "tabEdgeMotion"
-    )
-    val tabEdgeAlpha by androidx.compose.animation.core.animateFloatAsState(
-        targetValue = if (pageScroll > 0f) 1f else 0f,
-        animationSpec = androidx.compose.animation.core.tween(140),
-        label = "tabEdge"
-    )
             PredictiveBackHandler(enabled = ui.predictiveBack && tab != 0 && !showAbout) { progress ->
                 try {
                     progress.collect { backProgress = it.progress }
@@ -422,10 +410,6 @@ private fun AuroraApp() {
                     // scaffold used to paint its own surface over it.
                     containerColor = Color.Transparent
                 ) {
-                    CompositionLocalProvider(
-                        LocalShellBackdrop provides dockBackdrop,
-                        LocalReportPageScroll provides { progress -> pageScroll = progress }
-                    ) {
                     Column(
                         Modifier
                             .fillMaxSize()
@@ -439,9 +423,6 @@ private fun AuroraApp() {
                             beyondViewportPageCount = 3,
                             modifier = Modifier.fillMaxSize()
                         ) { page ->
-                            CompositionLocalProvider(
-                                LocalPageActive provides (pagerState.currentPage == page)
-                            ) {
                             when (page) {
                                 0 -> TonePage(state, dark, scope, onOpenPresets = { showPresets = true },
                                     onOpenBluetooth = { showBtCurve = true },
@@ -503,20 +484,16 @@ private fun AuroraApp() {
                                     onOpenAdmin = { showAdmin = true },
                                     onStatusClick = { showDiag = true }
                                 )
-                            }                            }
+                            }
 
                         }
-                    }                    }
+                    }
 
                 }
 
                 // Outside the layer the pages are drawn into: a blur node nested in its own
                 // source makes the platform renderer recurse until it overflows.
-                StatusBarScrollEdge(
-                    backdrop = dockBackdrop,
-                    alpha = { tabEdgeAlpha },
-                    moving = { tabEdgeMoving }
-                )
+                StatusBarBand(backdrop = dockBackdrop)
 
                 AuroraBottomBar(
                     selected = tab,
@@ -1530,6 +1507,7 @@ private fun DiagPanel(
         title = "诊断",
         subtitle = "先给结论，再列回执、会话与链路。",
         onBack = onDismiss,
+        fixedHeader = true,
         actions = {
             PanelButton("关闭", dark, true, Modifier.weight(1f), onDismiss)
         }

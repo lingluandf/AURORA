@@ -95,6 +95,7 @@ fun ThemePanel(
         title = "主题",
         subtitle = "只改变强调色，背景、卡片和文字保持原样。",
         onBack = onDismiss,
+        fixedHeader = true,
         actions = {
             PanelButton("关闭", dark, true, Modifier.weight(1f), onDismiss)
         }
