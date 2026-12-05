@@ -1110,6 +1110,7 @@ internal fun CurvePreview(
     // Scale ticks are read, not just seen: the grid's hairline colour is far too faint for a number,
     // so the labels take the metadata tone while the lines stay where they are.
     val scaleInk = MiuixTheme.colorScheme.onSurfaceVariantSummary
+    val scaleStyle = TextStyle(fontFamily = MiSans, fontSize = 10.sp, color = scaleInk)
     Canvas(
         modifier = Modifier
             .fillMaxWidth()
@@ -1147,7 +1148,7 @@ internal fun CurvePreview(
                     AnnotatedString(label),
                     // 10sp: the metadata step from DESIGN.md. At 9sp the minus sign and the digit
                     // ran together on a phone screen, which made -6 look like a different number.
-                    style = TextStyle(fontFamily = MiSans,fontSize = 10.sp, color = scaleInk)
+                    style = scaleStyle
                 )
                 drawText(
                     layout,
